@@ -2648,6 +2648,15 @@ int main(int argc, char** argv) {
                     diag.print(rate, wall, since, proc_sps);
                 }
             }
+            // The totals as they stand at the end: a short run (a recording
+            // decoded faster than real time) may end before a report is due.
+            {
+                auto now = std::chrono::steady_clock::now();
+                double wall = std::chrono::duration<double>(now - t0).count();
+                double since = std::chrono::duration<double>(now - t_last).count();
+                std::cerr << "[done]\n";
+                diag.print(rate, wall, since, since > 0.0 ? ((double)samps_since * 2.0) / since : 0.0);
+            }
         });
 
         // ---------------------------------------------------------
