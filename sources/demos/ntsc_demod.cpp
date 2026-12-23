@@ -897,6 +897,7 @@ struct LineDpll {
 
     void reset_signal() {
         falling_phi = 0.0f;
+        next_start_frac = 0.0f;
         N_est = (float)t.samp_per_line;
         phase_inc = 1.0f / N_est;
         phi = 0.0f;
@@ -952,7 +953,20 @@ struct LineDpll {
         }
     }
 
-    inline bool push(float x_in, float* out_line, bool& is_vsync, int& orig_len) {
+    // A line is handed out from a whole sample on, but it really begins (the
+    // timing loop's phase passes zero) somewhere before that sample. start_frac
+    // says how far before, in samples, 0 up to 1, for the line handed out.
+    // Without it every line sits up to a sample off sideways, differently from
+    // the next one.
+    float next_start_frac = 0.0f;
+
+    inline float take_start_frac() {
+        const float mine = next_start_frac;
+        next_start_frac = std::clamp(phi * N_est, 0.0f, 0.999f);   // phi is what is left after the wrap
+        return mine;
+    }
+
+    inline bool push(float x_in, float* out_line, bool& is_vsync, int& orig_len, float& start_frac) {
         is_vsync = false;
         bool emit = false;
 
@@ -993,6 +1007,7 @@ struct LineDpll {
             phi += phase_inc;
             if (phi >= 1.0f) {
                 phi -= 1.0f;
+                start_frac = take_start_frac();
                 emit = true;
                 orig_len = samples_in_line;
                 samples_in_line = 0;
@@ -1211,6 +1226,7 @@ struct LineDpll {
 
         if (phi >= 1.0f) {
             phi -= 1.0f;
+            start_frac = take_start_frac();
 
             // Adaptive leak rates: very slow when stably locked, faster when hunting
             float leak = (is_locked && lines_locked > 100) ? 0.00001f : (is_locked ? 0.00005f : 0.0002f);
@@ -1518,7 +1534,9 @@ struct NtscDecoder {
     bool vsync_locked = false;
     int flush_frames = 0, frames_since_flush = 0;
     float avg_burst_amp = 0.0f;
-    int xmap[OUT_W];
+    // Where each output pixel falls in a line's samples, for a line that starts
+    // exactly on a sample (process_line takes the line's own start_frac off).
+    float xpos[OUT_W + 2];
     bool write_stdout = true;
 
     std::string dump_dir;
@@ -1555,7 +1573,20 @@ struct NtscDecoder {
     alignas(64) float V_line[MAX_LINE_SAMPS];
     alignas(64) float U_prev_raw[MAX_LINE_SAMPS];
     alignas(64) float V_prev_raw[MAX_LINE_SAMPS];
-    alignas(64) float C_prev_raw[MAX_LINE_SAMPS];
+    // The colour band of this line and of the one before, for the comb. Each
+    // is kept as its own line's samples, so the one before is read start_frac
+    // apart (c_prev_frac is its start_frac); the padding takes the sample that
+    // reaches past either end.
+    static constexpr int C_PAD = 8;
+    alignas(64) float C_raw[2][MAX_LINE_SAMPS + 2 * C_PAD];
+    int c_flip = 0;
+    float c_prev_frac = 0.0f;
+    bool c_prev_valid = false;
+
+    void clear_comb() {
+        std::memset(C_raw, 0, sizeof(C_raw));
+        c_prev_valid = false;
+    }
     alignas(64) float prev_comp_line[MAX_LINE_SAMPS];
 
     // Precomputed per-line oscillator (computed once per line; stored to enable NEON vector loads)
@@ -1630,15 +1661,14 @@ struct NtscDecoder {
 
         std::memset(U_prev_raw, 0, sizeof(U_prev_raw));
         std::memset(V_prev_raw, 0, sizeof(V_prev_raw));
-        std::memset(C_prev_raw, 0, sizeof(C_prev_raw));
+        clear_comb();
         std::memset(prev_comp_line, 0, sizeof(prev_comp_line));
         
         int a0 = std::clamp(t.active_start - 7, 0, t.samp_per_line);
         int a1 = std::clamp(a0 + t.active_samp, 0, t.samp_per_line);
         int active_len = std::max(1, a1 - a0);
-        for (int x = 0; x < OUT_W; x++) {
-            int si = a0 + (int)((long long)x * active_len / OUT_W);
-            xmap[x] = std::clamp(si, 0, t.samp_per_line - 1);
+        for (int x = 0; x < OUT_W + 2; x++) {
+            xpos[x] = (float)a0 + (float)x * (float)active_len / (float)OUT_W;
         }
         reset_signal();
     }
@@ -1663,7 +1693,7 @@ struct NtscDecoder {
         std::memset(V_line, 0, sizeof(V_line));
         std::memset(U_prev_raw, 0, sizeof(U_prev_raw));
         std::memset(V_prev_raw, 0, sizeof(V_prev_raw));
-        std::memset(C_prev_raw, 0, sizeof(C_prev_raw));
+        clear_comb();
         std::memset(prev_comp_line, 0, sizeof(prev_comp_line));
 
         // Black studio-range YUYV prevents a partially old raster after retune.
@@ -1760,7 +1790,7 @@ struct NtscDecoder {
         }
     }
 
-    inline void process_line(const float* ln, bool is_vsync, int orig_len) {
+    inline void process_line(const float* ln, bool is_vsync, int orig_len, float start_frac = 0.0f) {
         // Qualify vertical sync with hysteresis. A real NTSC vertical interval
         // intentionally replaces ordinary H-sync with equalizing/serration
         // pulses, briefly lowering hsync_quality every field. A single 0.75
@@ -1822,7 +1852,7 @@ struct NtscDecoder {
             // 2-line comb must not average field 2 against field 1's last line.
             std::memset(U_prev_raw, 0, sizeof(U_prev_raw));
             std::memset(V_prev_raw, 0, sizeof(V_prev_raw));
-            std::memset(C_prev_raw, 0, sizeof(C_prev_raw));
+            clear_comb();
             return;
         }
         if (!ln) return;
@@ -1863,7 +1893,7 @@ struct NtscDecoder {
             const float skipped_d_phi =
                 2.0f * (float)M_PI * fsc_norm + fsc_dp;
             fsc_phase = wrap_pm_pi(fsc_phase + (float)actual_len * skipped_d_phi);
-            std::memset(C_prev_raw, 0, sizeof(C_prev_raw));
+            clear_comb();
             if (diag) {
                 diag->color_locked = 0;
                 diag->color_killed_lines++;
@@ -2039,6 +2069,14 @@ struct NtscDecoder {
         fsc_phase += (float)actual_len * d_phi;
         fsc_phase = wrap_pm_pi(fsc_phase);
 
+        // Sample i of this line is start_frac past its line's start; the same
+        // place in the line before is its sample i + (start_frac - c_prev_frac).
+        float* cc = C_raw[c_flip] + C_PAD;
+        const float* cp = C_raw[c_flip ^ 1] + C_PAD;
+        const float c_shift = c_prev_valid ? std::clamp(start_frac - c_prev_frac, -1.0f, 1.0f) : 0.0f;
+        const int c_step = (c_shift >= 0.0f) ? 1 : -1;
+        const float cw1 = std::fabs(c_shift), cw0 = 1.0f - cw1;
+
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
         // 7-tap FIR with exact mathematical zero at fSC (3.579545 MHz) and -6 dB rolloff at Nyquist:
         // H(w_sc) = h3 - 2*h1 = 0.375 - 2*(0.1875) = 0.000000 (-inf dB subcarrier rejection)
@@ -2056,6 +2094,7 @@ struct NtscDecoder {
 
         float32x4_t v_h0 = vdupq_n_f32(0.125f);
         float32x4_t v_h2 = vdupq_n_f32(0.25f); 
+        const float32x4_t v_cw0 = vdupq_n_f32(cw0), v_cw1 = vdupq_n_f32(cw1);
 
         float init_hist[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float32x4_t prev1 = vld1q_f32(init_hist);
@@ -2083,8 +2122,9 @@ struct NtscDecoder {
             v_chroma = vmlsq_f32(v_chroma, sum26, v_h2); // Subtract taps 2 and 6
             v_chroma = vmlaq_f32(v_chroma, v_z4, v_h2);  // Add tap 4
             
-            float32x4_t v_c_prev = vld1q_f32(&C_prev_raw[i]);
-            vst1q_f32(&C_prev_raw[i], v_chroma);
+            float32x4_t v_c_prev = vmlaq_f32(vmulq_f32(vld1q_f32(&cp[i]), v_cw0),
+                                             vld1q_f32(&cp[i + c_step]), v_cw1);
+            vst1q_f32(&cc[i], v_chroma);
 
             // 2-line vertical comb filter in RF/chroma domain:
             // Subcarrier inverts 180° on adjacent lines, so C[k] - C[k-1] adds chroma and cancels luma!
@@ -2137,8 +2177,8 @@ struct NtscDecoder {
             hist[0] = comp;
 
             float chroma = 0.125f * (z0 + z8) - 0.25f * (z2 + z6) + 0.25f * z4;
-            float c_prev = C_prev_raw[i];
-            C_prev_raw[i] = chroma;
+            float c_prev = cw0 * cp[i] + cw1 * cp[i + c_step];
+            cc[i] = chroma;
             float c_clean = (chroma - c_prev) * 0.5f;
 
             float y_raw = z4 - (color_valid ? c_clean : 0.0f);
@@ -2169,8 +2209,8 @@ struct NtscDecoder {
             hist[0] = comp;
 
             float chroma = 0.125f * (z0 + z8) - 0.25f * (z2 + z6) + 0.25f * z4;
-            float c_prev = C_prev_raw[i];
-            C_prev_raw[i] = chroma;
+            float c_prev = cw0 * cp[i] + cw1 * cp[i + c_step];
+            cc[i] = chroma;
             float c_clean = (chroma - c_prev) * 0.5f;
 
             float y_raw = z4 - (color_valid ? c_clean : 0.0f);
@@ -2189,79 +2229,66 @@ struct NtscDecoder {
         if (out_line < OUT_H) {
             uint8_t* dst = frame_yuv.data();
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            float32x4_t v_y_off = vdupq_n_f32(16.0f);
-            float32x4_t v_uv_off = vdupq_n_f32(128.0f);
-            v_half = vdupq_n_f32(0.5f);
-            float32x4_t v_color_en = vdupq_n_f32((!no_color && color_valid) ? 1.0f : 0.0f);
-
-            int x = 0;
-            for (; x <= OUT_W - 16; x += 16) {
-                float ye_arr[8], yo_arr[8], u_arr[8], v_arr[8];
-
-                for (int k = 0; k < 8; k++) {
-                    int si0 = xmap[x + k*2];
-                    int si1 = xmap[x + k*2 + 1];
-                    ye_arr[k] = Y_line[si0];
-                    yo_arr[k] = Y_line[si1];
-                    u_arr[k]  = U_line[si0] + U_line[si1];
-                    v_arr[k]  = V_line[si0] + V_line[si1];
-                }
-
-                float32x4_t ye1 = vaddq_f32(vld1q_f32(&ye_arr[0]), v_y_off);
-                float32x4_t ye2 = vaddq_f32(vld1q_f32(&ye_arr[4]), v_y_off);
-                int16x8_t ye_16 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(ye1)), vqmovn_s32(vcvtaq_s32_f32(ye2)));
-                uint8x8_t ye_8 = vqmovun_s16(ye_16);
-
-                float32x4_t yo1 = vaddq_f32(vld1q_f32(&yo_arr[0]), v_y_off);
-                float32x4_t yo2 = vaddq_f32(vld1q_f32(&yo_arr[4]), v_y_off);
-                int16x8_t yo_16 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(yo1)), vqmovn_s32(vcvtaq_s32_f32(yo2)));
-                uint8x8_t yo_8 = vqmovun_s16(yo_16);
-
-                float32x4_t u_in1 = vmulq_f32(vld1q_f32(&u_arr[0]), v_color_en);
-                float32x4_t u_in2 = vmulq_f32(vld1q_f32(&u_arr[4]), v_color_en);
-                float32x4_t u1 = vmlaq_f32(v_uv_off, u_in1, v_half);
-                float32x4_t u2 = vmlaq_f32(v_uv_off, u_in2, v_half);
-                int16x8_t u_16 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(u1)), vqmovn_s32(vcvtaq_s32_f32(u2)));
-                uint8x8_t u_8 = vqmovun_s16(u_16);
-
-                float32x4_t v_in1 = vmulq_f32(vld1q_f32(&v_arr[0]), v_color_en);
-                float32x4_t v_in2 = vmulq_f32(vld1q_f32(&v_arr[4]), v_color_en);
-                float32x4_t v1 = vmlaq_f32(v_uv_off, v_in1, v_half);
-                float32x4_t v2 = vmlaq_f32(v_uv_off, v_in2, v_half);
-                int16x8_t v_16 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(v1)), vqmovn_s32(vcvtaq_s32_f32(v2)));
-                uint8x8_t v_8 = vqmovun_s16(v_16);
-
-                uint8x8x4_t yuyv = {ye_8, u_8, yo_8, v_8};
-                int idx1 = (out_line * OUT_W + x) * 2;
-                int idx2 = ((out_line + 1) * OUT_W + x) * 2;
-                vst4_u8(&dst[idx1], yuyv);
-                vst4_u8(&dst[idx2], yuyv);
+            // Each pixel from where it falls in this line's samples, the line's
+            // own start_frac taken off so that every line's pixels are at the
+            // same place in the picture. Between samples: a cubic through four
+            // of them for brightness (taking the nearest one instead beat with
+            // fine detail into a ripple some 8 pixels wide), a straight line
+            // for the colour, which is low-passed already.
+            alignas(64) float ypix[OUT_W + 16];
+            alignas(64) float upix[OUT_W / 2 + 8], vpix[OUT_W / 2 + 8];
+            const bool colour_out = !no_color && color_valid;
+            for (int x = 0; x < OUT_W; x++) {
+                const float p = xpos[x] - start_frac;
+                const int i0 = (int)p;
+                const float f = p - (float)i0;
+                const float f2 = f * f, f3 = f2 * f;
+                const float* y = &Y_line[i0];
+                ypix[x] = (-0.5f * f3 + f2 - 0.5f * f) * y[-1] + (1.5f * f3 - 2.5f * f2 + 1.0f) * y[0]
+                        + (-1.5f * f3 + 2.0f * f2 + 0.5f * f) * y[1] + (0.5f * f3 - 0.5f * f2) * y[2];
             }
-
-            for (; x < OUT_W; x += 2) {
-#else
             for (int x = 0; x < OUT_W; x += 2) {
-#endif
-                int si0 = xmap[x], si1 = xmap[x+1];
-
-                int y0 = 16 + (int)(Y_line[si0]);
-                int y1 = 16 + (int)(Y_line[si1]);
-
-                int u = 128, v = 128;
-                if (!no_color && color_valid) {
-                    u += (int)((U_line[si0] + U_line[si1]) * 0.5f);
-                    v += (int)((V_line[si0] + V_line[si1]) * 0.5f);
-                }
-
-                int idx1 = (out_line * OUT_W + x) * 2;
-                int idx2 = ((out_line + 1) * OUT_W + x) * 2;
-
-                dst[idx1 + 0] = dst[idx2 + 0] = u8_sat(y0);
-                dst[idx1 + 1] = dst[idx2 + 1] = u8_sat(u);
-                dst[idx1 + 2] = dst[idx2 + 2] = u8_sat(y1);
-                dst[idx1 + 3] = dst[idx2 + 3] = u8_sat(v);
+                if (!colour_out) { upix[x >> 1] = 0.0f; vpix[x >> 1] = 0.0f; continue; }
+                const float p = 0.5f * (xpos[x] + xpos[x + 1]) - start_frac;
+                const int i0 = (int)p;
+                const float f = p - (float)i0;
+                upix[x >> 1] = U_line[i0] + (U_line[i0 + 1] - U_line[i0]) * f;
+                vpix[x >> 1] = V_line[i0] + (V_line[i0 + 1] - V_line[i0]) * f;
             }
+
+            uint8_t* row0 = dst + (size_t)out_line * OUT_W * 2;
+            uint8_t* row1 = row0 + (size_t)OUT_W * 2;
+            int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const float32x4_t v_y_off = vdupq_n_f32(16.0f);
+            const float32x4_t v_uv_off = vdupq_n_f32(128.0f);
+            for (; x <= OUT_W - 16; x += 16) {
+                const float32x4x2_t ya = vld2q_f32(&ypix[x]);       // even pixels, odd pixels
+                const float32x4x2_t yb = vld2q_f32(&ypix[x + 8]);
+                auto to_u8 = [](float32x4_t a, float32x4_t b) {
+                    return vqmovun_s16(vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(a)), vqmovn_s32(vcvtaq_s32_f32(b))));
+                };
+                uint8x8x4_t yuyv;
+                yuyv.val[0] = to_u8(vaddq_f32(ya.val[0], v_y_off), vaddq_f32(yb.val[0], v_y_off));
+                yuyv.val[1] = to_u8(vaddq_f32(vld1q_f32(&upix[x >> 1]), v_uv_off),
+                                    vaddq_f32(vld1q_f32(&upix[(x >> 1) + 4]), v_uv_off));
+                yuyv.val[2] = to_u8(vaddq_f32(ya.val[1], v_y_off), vaddq_f32(yb.val[1], v_y_off));
+                yuyv.val[3] = to_u8(vaddq_f32(vld1q_f32(&vpix[x >> 1]), v_uv_off),
+                                    vaddq_f32(vld1q_f32(&vpix[(x >> 1) + 4]), v_uv_off));
+                vst4_u8(row0 + x * 2, yuyv);
+                vst4_u8(row1 + x * 2, yuyv);
+            }
+#endif
+            for (; x < OUT_W; x += 2) {
+                row0[x * 2 + 0] = row1[x * 2 + 0] = u8_sat(16 + (int)std::lrintf(ypix[x]));
+                row0[x * 2 + 1] = row1[x * 2 + 1] = u8_sat(128 + (int)std::lrintf(upix[x >> 1]));
+                row0[x * 2 + 2] = row1[x * 2 + 2] = u8_sat(16 + (int)std::lrintf(ypix[x + 1]));
+                row0[x * 2 + 3] = row1[x * 2 + 3] = u8_sat(128 + (int)std::lrintf(vpix[x >> 1]));
+            }
+            // This line is now "the line before" for the comb.
+            c_flip ^= 1;
+            c_prev_frac = start_frac;
+            c_prev_valid = true;
             if (lines) lines->line(out_line / 2, line_flags(!no_color && color_valid, false), cur_arrival_ns,
                                    dst + (size_t)out_line * OUT_W * 2);
             out_line += 2;
@@ -2544,7 +2571,6 @@ int main(int argc, char** argv) {
         }
 
         bool use_deemph = !has_arg(argc, argv, "--no_deemph");
-
         // ---------------------------------------------------------
         // THREAD 2: CONSUMER (de-emphasis, DPLL, and NTSC decoder)
         // ---------------------------------------------------------
@@ -2617,7 +2643,8 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < chunk; i++) {
                         bool is_vsync = false;
                         int orig_len = 0; 
-                        if (dpll.push(consumer_buf[i], line_fixed, is_vsync, orig_len)) {
+                        float start_frac = 0.0f;
+                        if (dpll.push(consumer_buf[i], line_fixed, is_vsync, orig_len, start_frac)) {
                             int left = lines_left.load(std::memory_order_relaxed);
                             if (dump_lines_f && left > 0 && diag.lock == 1) {
                                 std::fwrite(line_fixed, sizeof(float), (size_t)timing.samp_per_line, dump_lines_f);
@@ -2627,7 +2654,7 @@ int main(int argc, char** argv) {
                                         running.store(false, std::memory_order_release);
                                 }
                             }
-                            ntsc.process_line(line_fixed, is_vsync, orig_len);
+                            ntsc.process_line(line_fixed, is_vsync, orig_len, start_frac);
                         } else if (is_vsync) {
                             ntsc.process_line(nullptr, true, 0);
                         }
