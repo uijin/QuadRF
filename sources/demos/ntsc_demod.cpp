@@ -874,6 +874,12 @@ struct LineDpll {
     int cur_frame_missed = 0;
     int cur_frame_v_half = 0;
 
+    // The start of a signal, kept until its levels have been measured: looked
+    // at every 8 lines, given up on (and guessed) after 32.
+    static constexpr int ACQ_STEP = 8 * 910, ACQ_MAX = 4 * ACQ_STEP;
+    float acq[ACQ_MAX];
+    int acq_n = 0;
+
     static constexpr int BUF_CAP  = 4096;
     static constexpr int BUF_MASK = BUF_CAP - 1;
     alignas(64) float buf[BUF_CAP];
@@ -891,6 +897,61 @@ struct LineDpll {
 
     inline void set_gains(float kp, float ki) { Kp = kp; Ki = ki; }
 
+    // The sync tip and blanking levels of a signal not yet locked to, from the
+    // acq_n samples gathered. The sync tip is the lowest level there is. A
+    // threshold a little above it, an eighth of the way to the brightest level,
+    // is inside every sync pulse whatever the picture; the runs under it that
+    // are as long as a line sync are line syncs, and what follows each of them
+    // is the back porch, which is at blanking. With too few such pulses (a
+    // vertical interval, or no signal) nothing is set, unless `anyway`: then
+    // blanking is taken as 2/7 of the way from the tip to the brightest level.
+    bool measure_first_levels(bool anyway) {
+        const int n = acq_n;
+        if (n < 2 * t.samp_per_line) return false;
+        std::vector<float> sorted(acq, acq + n);
+        const size_t lo_at = (size_t)(0.01 * n), hi_at = (size_t)(0.995 * n);
+        std::nth_element(sorted.begin(), sorted.begin() + lo_at, sorted.end());
+        const float lowest = sorted[lo_at];
+        std::nth_element(sorted.begin(), sorted.begin() + hi_at, sorted.end());
+        const float highest = sorted[hi_at];
+        const float span = highest - lowest;
+        if (span >= 0.15f) {
+            const float thr = lowest + 0.125f * span;
+            const int w_min = (int)(0.6f * (float)t.sync_samp), w_max = (int)(1.5f * (float)t.sync_samp);
+            std::vector<float> tips, porches;
+            for (int i = 0; i < n;) {
+                if (acq[i] >= thr) { i++; continue; }
+                int j = i;
+                while (j < n && acq[j] < thr) j++;
+                const int w = j - i;
+                if (w >= w_min && w <= w_max && j + 30 < n) {
+                    float tip = 0.0f, porch = 0.0f;
+                    for (int k = i + w / 4; k < i + w - w / 4; k++) tip += acq[k];
+                    for (int k = j + 10; k < j + 30; k++) porch += acq[k];
+                    tips.push_back(tip / (float)(w - w / 4 - w / 4));
+                    porches.push_back(porch / 20.0f);
+                }
+                i = j;
+            }
+            if (tips.size() >= 3) {
+                std::nth_element(tips.begin(), tips.begin() + tips.size() / 2, tips.end());
+                std::nth_element(porches.begin(), porches.begin() + porches.size() / 2, porches.end());
+                const float tip = tips[tips.size() / 2], porch = porches[porches.size() / 2];
+                if (porch - tip >= 0.08f) {
+                    sync_tip = std::clamp(tip, -1.40f, 0.10f);
+                    blank_level = std::clamp(porch, sync_tip + 0.08f, 0.50f);
+                    white_peak = std::clamp(std::max(highest, blank_level + 2.0f * (porch - tip)), 0.20f, 2.00f);
+                    return true;
+                }
+            }
+        }
+        if (!anyway) return false;
+        sync_tip = std::clamp(lowest, -1.40f, 0.00f);
+        blank_level = std::clamp(lowest + span * (2.0f / 7.0f), sync_tip + 0.08f, 0.50f);
+        white_peak = std::clamp(highest, 0.40f, 1.80f);
+        return true;
+    }
+
     inline void update_slice_levels() {
         float sync_depth = std::clamp(blank_level - sync_tip, 0.20f, 0.70f);
         slice_thr = sync_tip + sync_depth * 0.50f;
@@ -900,6 +961,7 @@ struct LineDpll {
     void reset_signal() {
         falling_phi = 0.0f;
         next_start_frac = 0.0f;
+        acq_n = 0;
         N_est = (float)t.samp_per_line;
         phase_inc = 1.0f / N_est;
         phi = 0.0f;
@@ -996,20 +1058,16 @@ struct LineDpll {
         float s = lp_signal.step(x_notch);
 
         if (!initial_dc_set) {
-            if (samples_in_line == 1) {
-                sync_tip = s;
-                blank_level = s;
-                white_peak = s;
-            } else {
-                if (s < sync_tip && s > -1.50f) sync_tip = s;
-                if (s > blank_level && s < 1.00f) blank_level = s;
-                if (s > white_peak && s < 2.00f) white_peak = s;
-            }
-            if (samples_in_line >= 910) {
+            // The first levels, from a stretch of signal looked at as a whole
+            // (measure_first_levels). They used to be the lowest and highest
+            // sample of the first line, which put "blanking" up in the picture:
+            // the slicer then cut through picture content and found few real
+            // syncs until the levels had leaked down, half a second later.
+            if (acq_n < ACQ_MAX) acq[acq_n++] = s;
+            if (acq_n % ACQ_STEP == 0 && (measure_first_levels(false) || acq_n >= ACQ_MAX)) {
+                if (acq_n >= ACQ_MAX) measure_first_levels(true);
                 initial_dc_set = true;
-                sync_tip = std::clamp(sync_tip, -1.40f, 0.00f);
-                blank_level = std::clamp(blank_level, sync_tip + 0.20f, 0.50f);
-                white_peak = std::clamp(white_peak, 0.40f, 1.80f);
+                acq_n = 0;
                 update_slice_levels();
             }
             phi += phase_inc;
@@ -1248,6 +1306,14 @@ struct LineDpll {
             white_peak = std::clamp(white_peak, 0.20f, 2.00f);
             update_slice_levels();
             
+            // With nothing to lock to, the line length is whatever chance
+            // pulses last made it; let it come back to the standard's, so that
+            // pictures of static keep coming at the usual rate.
+            if (!is_locked) {
+                N_est += 0.02f * ((float)t.samp_per_line - N_est);
+                phase_inc = 1.0f / N_est;
+            }
+
             if (!sync_seen_this_line) {
                 missed_syncs++;
                 cur_frame_missed++;
