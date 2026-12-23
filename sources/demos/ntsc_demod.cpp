@@ -36,6 +36,10 @@
 #include <memory>
 #include <mutex>
 #include <csignal>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -120,6 +124,8 @@ static void usage() {
         << "  --dump_nlines <n>        Lines to write after lock (default: 32)\n"
         << "  --dump_stop              Exit when dump quotas are filled\n"
         << "  --duration <s>           Stop after this many seconds\n"
+        << "  --line_udp <host[:port]> Send every picture line as it is decoded, uncompressed, one\n"
+        << "                           UDP datagram a line (default port 5600; see LineSender)\n"
         << "  --iq_file <path>         Decode a quadrf-ntsc-iqrec recording (int16 I,Q at --rate)\n"
         << "                           instead of the radio. Every sample and picture is kept,\n"
         << "                           as fast as the machine allows.\n"
@@ -396,6 +402,7 @@ struct Diag {
     std::atomic<uint64_t> dropped_frames{0};
     std::atomic<uint32_t> display_q_level{0}, display_q_high_water{0};
     std::atomic<uint64_t> retune_count{0}, retune_failures{0}, last_retune_ns{0};
+    std::atomic<uint64_t> line_tx{0}, line_tx_fail{0};   // --line_udp datagrams sent / refused
 
     // Signal Quality Metrics
     float subcarrier_err_hz = 0.0f, noise_floor = 0.0f;
@@ -483,6 +490,8 @@ struct Diag {
             << "  display_q=" << display_level << "/" << display_high << "  v_sync=" << vsync_like.load() << "\n"
             << "       age: first line " << age_first_ms << " ms (max " << age_first_max_ms
             << ")  last line " << age_last_ms << " ms (max " << age_last_max_ms << ")  pictures=" << age_n << "\n"
+            << "       line_udp: sent+=" << line_tx.exchange(0, std::memory_order_relaxed)
+            << "  refused+=" << line_tx_fail.exchange(0, std::memory_order_relaxed) << "\n"
             << "       retune+=" << retunes << "  retune_err+=" << retune_errors
             << "  last_retune=" << retune_ms << " ms\n"
             << "       h_ok=" << hsync_ok.load() << "  h_bad=" << hsync_bad.load()
@@ -1281,6 +1290,94 @@ struct LineDpll {
 };
 
 // --------------------------
+// Line stream (--line_udp): each picture line the moment it is decoded
+// --------------------------
+// A picture sent whole has to wait for its last line: the top line is then a
+// field (16.7 ms) old before anything leaves. Sent a line at a time and not
+// compressed, a line leaves about as soon as its samples have arrived, and a
+// lost datagram costs one line. About 150 Mbit/s: for a wired or otherwise
+// roomy link between the receiver and the viewer.
+//
+// One UDP datagram per line, all integers little-endian:
+//   0  4  magic "QRFL". The first byte, 0x51, cannot begin an RTP packet
+//         (0x80..0xBF), so a viewer can take both on one port.
+//   4  1  version, 1
+//   5  1  type: 0 a picture line, 1 the end of a field (no payload)
+//   6  1  pixel format: 0 = Y0 U Y1 V (4:2:2), 8 bits, studio range, BT.601
+//   7  1  flags: bit 0 line sync locked, bit 1 vertical sync trusted,
+//         bit 2 colour decoded, bit 3 line repeated from the one above,
+//         bit 4 field parity known, bit 5 (with bit 4) the lower field
+//   8  4  seq: one more with every datagram, to count losses
+//  12  4  field: one more with every field
+//  16  2  row: 0 is the top line; in an end-of-field datagram, the rows sent
+//  18  2  width: pixels in the payload (640)
+//  20  2  rows: the rows of a whole field (240)
+//  22  2  age: from the line's samples reaching this program to this datagram
+//         being sent, in units of 10 microseconds (65535 = that or more)
+//  24  .. width * 2 bytes of pixels (type 0)
+// A field's lines carry the same field number. Its end is told twice over: by
+// the end-of-field datagram, and by the next line's new field number.
+struct LineSender {
+    static constexpr int HEADER = 24;
+    static constexpr int FIELD_ROWS = OUT_H / 2;
+    enum : uint8_t { F_SYNC = 1, F_VERTICAL = 2, F_COLOUR = 4, F_REPEATED = 8 };
+
+    int fd = -1;
+    uint32_t seq = 0, field = 0;
+    Diag* diag = nullptr;
+    uint8_t pkt[HEADER + OUT_W * 2];
+
+    static void put16(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+    static void put32(uint8_t* p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
+
+    // dest: host or host:port
+    bool open(const std::string& dest, std::string& err) {
+        std::string host = dest, port = "5600";
+        size_t colon = dest.rfind(':');
+        if (colon != std::string::npos) { host = dest.substr(0, colon); port = dest.substr(colon + 1); }
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        int rc = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+        if (rc != 0 || !res) { err = ::gai_strerror(rc); return false; }
+        fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        bool ok = fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0;
+        ::freeaddrinfo(res);
+        if (!ok) { err = std::strerror(errno); if (fd >= 0) ::close(fd); fd = -1; return false; }
+        int buf = 4 << 20;   // room for the burst of lines one block of samples yields
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+        std::memcpy(pkt, "QRFL", 4);
+        pkt[4] = 1;
+        pkt[6] = 0;
+        put16(pkt + 18, OUT_W);
+        put16(pkt + 20, FIELD_ROWS);
+        return true;
+    }
+
+    inline void send(uint8_t type, uint8_t flags, int row, uint64_t arrival_ns, const uint8_t* pixels) {
+        if (fd < 0) return;
+        pkt[5] = type;
+        pkt[7] = flags;
+        put32(pkt + 8, seq++);
+        put32(pkt + 12, field);
+        put16(pkt + 16, (uint32_t)row);
+        uint64_t age = arrival_ns ? (now_ns() - arrival_ns) / 10000u : 65535u;
+        put16(pkt + 22, (uint32_t)std::min<uint64_t>(age, 65535u));
+        size_t len = HEADER;
+        if (pixels) { std::memcpy(pkt + HEADER, pixels, (size_t)OUT_W * 2); len += (size_t)OUT_W * 2; }
+        // Never wait for the network: a datagram that does not fit is a lost line.
+        ssize_t w = ::send(fd, pkt, len, MSG_DONTWAIT);
+        if (diag) (w == (ssize_t)len ? diag->line_tx : diag->line_tx_fail).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void line(int row, uint8_t flags, uint64_t arrival_ns, const uint8_t* pixels) { send(0, flags, row, arrival_ns, pixels); }
+    void end_field(int rows_sent, uint8_t flags, uint64_t arrival_ns) {
+        send(1, flags, rows_sent, arrival_ns, nullptr);
+        field++;
+    }
+};
+
+// --------------------------
 // Decoupled Non-blocking Display Worker
 // --------------------------
 struct DisplayWorker {
@@ -1439,6 +1536,16 @@ struct NtscDecoder {
     // decoded were handed to this program; set by the consumer loop.
     uint64_t cur_arrival_ns = 0;
     uint64_t frame_first_ns = 0, frame_last_ns = 0;
+    LineSender* lines = nullptr;   // --line_udp
+
+    inline uint8_t line_flags(bool colour, bool repeated) const {
+        uint8_t f = 0;
+        if (diag && diag->sync_locked) f |= LineSender::F_SYNC;
+        if (vsync_locked) f |= LineSender::F_VERTICAL;
+        if (colour) f |= LineSender::F_COLOUR;
+        if (repeated) f |= LineSender::F_REPEATED;
+        return f;
+    }
     // What ended the picture last sent (frame log): 1 vertical sync found,
     // 2 best-effort count of samples, 3 time-out waiting for a vertical sync.
     int last_boundary_kind = 0;
@@ -1702,6 +1809,7 @@ struct NtscDecoder {
             } else if (out_line > 0 && diag) {
                 diag->short_fields++;
             }
+            if (lines && out_line > 0) lines->end_field(out_line / 2, line_flags(false, false), cur_arrival_ns);
             out_line = 0;
             lines_since_v = 0;
             if (best_effort_boundary && !sync_timeout) {
@@ -1746,6 +1854,8 @@ struct NtscDecoder {
                 const uint8_t* previous = dst + (size_t)(out_line - 2) * row_bytes;
                 std::memcpy(dst + (size_t)out_line * row_bytes, previous, row_bytes);
                 std::memcpy(dst + (size_t)(out_line + 1) * row_bytes, previous, row_bytes);
+                if (lines) lines->line(out_line / 2, line_flags(false, true), cur_arrival_ns,
+                                       dst + (size_t)out_line * row_bytes);
             }
             out_line += 2;
 
@@ -2152,6 +2262,8 @@ struct NtscDecoder {
                 dst[idx1 + 2] = dst[idx2 + 2] = u8_sat(y1);
                 dst[idx1 + 3] = dst[idx2 + 3] = u8_sat(v);
             }
+            if (lines) lines->line(out_line / 2, line_flags(!no_color && color_valid, false), cur_arrival_ns,
+                                   dst + (size_t)out_line * OUT_W * 2);
             out_line += 2;
         }
     }
@@ -2226,6 +2338,7 @@ int main(int argc, char** argv) {
     double duration = get_dbl(argc, argv, "--duration", 0.0);
     const std::string iq_file = get_str(argc, argv, "--iq_file", "");
     const bool iq_pace = has_arg(argc, argv, "--iq_pace");
+    const std::string line_udp = get_str(argc, argv, "--line_udp", "");
 
     long long bytes_per_line = get_i64(argc, argv, "--bytes_per_line", -1);
     long long lines = get_i64(argc, argv, "--lines", -1);
@@ -2326,6 +2439,17 @@ int main(int argc, char** argv) {
         std::atomic<uint64_t> signal_generation{0};
         NtscDecoder ntsc(no_color, &diag, flush_frames, hue_deg, saturation, fs_vid);
         ntsc.tune_request_mhz = &tune_request_mhz;
+        LineSender line_sender;
+        if (!line_udp.empty()) {
+            std::string err;
+            line_sender.diag = &diag;
+            if (!line_sender.open(line_udp, err)) {
+                std::cerr << "--line_udp " << line_udp << ": " << err << "\n";
+                return 1;
+            }
+            ntsc.lines = &line_sender;
+            std::cerr << "  line_udp  = " << line_udp << " (one datagram a line, uncompressed)\n";
+        }
         bool write_stdout = has_arg(argc, argv, "--stdout") || 
             (!has_arg(argc, argv, "--no_stdout") && dump_ppm_dir.empty() && !isatty(fileno(stdout)));
         ntsc.write_stdout = write_stdout;
