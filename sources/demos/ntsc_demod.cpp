@@ -111,6 +111,8 @@ static void usage() {
         << "  --no_deemph              Disable CCIR-405 de-emphasis\n"
         << "  --no_dpll                Disable line DPLL (assume exact line timing)\n"
         << "  --no_color               Force grayscale\n"
+        << "  --swap_fields            The two fields the other way up (a camera that sends them so)\n"
+        << "  --line_double            Every field line on two rows, as before, instead of each field on its own rows\n"
         << "  --stdout                 Force writing raw YUV to stdout (auto-disabled if stdout is a TTY)\n"
         << "  --no_stdout              Disable writing raw YUV to stdout\n"
         << "  --dump_ppm <dir>         Write decoded frames as PPM stills\n"
@@ -960,6 +962,12 @@ struct LineDpll {
     // the next one.
     float next_start_frac = 0.0f;
 
+    // Where in the line the vertical sync began: the timing loop's phase at
+    // the leading edge of its first broad pulse, 0 up to 1. In an interlaced
+    // signal the two fields begin half a line apart, so this alternates
+    // between about 0 and about 0.5; it says which field is which.
+    float vsync_run_phi = 0.0f, vsync_phi = 0.0f;
+
     inline float take_start_frac() {
         const float mine = next_start_frac;
         next_start_frac = std::clamp(phi * N_est, 0.0f, 0.999f);   // phi is what is left after the wrap
@@ -1178,6 +1186,7 @@ struct LineDpll {
                     // Vertical serration pulse: mark sync seen!
                     sync_seen_this_line = true;
                     bad_syncs_in_a_row = 0;
+                    if (vsync_integrator == 0) vsync_run_phi = falling_phi;
                     vsync_integrator++;
                     // A broad vertical pulse is also safe evidence for the
                     // bottom of sync, but there is no horizontal back porch.
@@ -1191,6 +1200,7 @@ struct LineDpll {
 
                 if (vsync_integrator == 2) {
                     is_vsync = true;
+                    vsync_phi = vsync_run_phi;
                     vsync_integrator = 3; 
                     if (diag) diag->vsync_like++;
                 }
@@ -1336,7 +1346,7 @@ struct LineDpll {
 struct LineSender {
     static constexpr int HEADER = 24;
     static constexpr int FIELD_ROWS = OUT_H / 2;
-    enum : uint8_t { F_SYNC = 1, F_VERTICAL = 2, F_COLOUR = 4, F_REPEATED = 8 };
+    enum : uint8_t { F_SYNC = 1, F_VERTICAL = 2, F_COLOUR = 4, F_REPEATED = 8, F_PARITY = 16, F_LOWER = 32 };
 
     int fd = -1;
     uint32_t seq = 0, field = 0;
@@ -1556,17 +1566,125 @@ struct NtscDecoder {
     uint64_t frame_first_ns = 0, frame_last_ns = 0;
     LineSender* lines = nullptr;   // --line_udp
 
+    // Interlace. A field is every other line of the picture, and the two
+    // fields are half a line apart. As this decoder counts lines, the field
+    // whose vertical sync began at the start of a line is the upper one (its
+    // lines go on the even rows) and the one whose sync began half a line in
+    // is the lower: measured on a camera, where the other way round made each
+    // picture agree worse with its neighbours than no placing at all.
+    //
+    // Each field's lines go on their own rows. The row between two of them is
+    // their average where the picture is moving, and where it is still, the
+    // other field's own line, which lies exactly there: full detail for what
+    // holds still, and text that a camera or an on-screen display puts on the
+    // same lines of both fields stays where it is instead of stepping up and
+    // down. "Still" is judged per pixel against the same field one picture
+    // earlier. Nothing is held back: only lines already decoded are used.
+    // While it is not known which field this is (no vertical sync was found
+    // for it), each line goes on two rows as before.
+    bool parity_known = false;
+    int field_lower = 0;
+    bool swap_fields = false;
+    bool line_double = false;      // --line_double: the old way, for comparison
+    alignas(64) uint8_t row_cur[OUT_W * 2];
+    alignas(64) uint8_t row_prev[OUT_W * 2];
+    static constexpr int FIELD_ROWS = OUT_H / 2;
+    // The last lines of each field (0 upper, 1 lower), and for each pixel how
+    // much its brightness differed from the picture before (0..255).
+    std::vector<uint8_t> field_rows[2];
+    std::vector<uint8_t> field_moved[2];
+    // Below STILL a pixel counts as not having moved; above MOVING, as moving.
+    // Between the two the row is blended. Noise alone must stay under STILL.
+    static constexpr int STILL = 20, MOVING = 44;
+    // The other field's line counts as detail when it is further than DETAIL
+    // from the average of the lines above and below; under FLAT, as none.
+    static constexpr int FLAT = 12, DETAIL = 30;
+
+    // How much each pixel of `cur` differs in brightness from `old` (the same
+    // line one picture earlier), smoothed over five pixels so that noise on
+    // one pixel does not count as movement.
+    inline void movement(const uint8_t* cur, const uint8_t* old, uint8_t* moved) {
+        int d[OUT_W + 4];
+        d[0] = d[1] = d[OUT_W + 2] = d[OUT_W + 3] = 0;
+        for (int x = 0; x < OUT_W; x++) d[x + 2] = std::abs((int)cur[2 * x] - (int)old[2 * x]);
+        for (int x = 0; x < OUT_W; x++) {
+            moved[x] = (uint8_t)std::min(255, (d[x] + d[x + 1] + d[x + 2] + d[x + 3] + d[x + 4]) / 5);
+        }
+    }
+
+    // The row between two lines of this field: their average where either
+    // field moved there, the other field's line (`other`) where both are still.
+    inline void between(uint8_t* out, const uint8_t* above, const uint8_t* below, const uint8_t* other,
+                        const uint8_t* m_above, const uint8_t* m_below, const uint8_t* m_other) {
+        for (int x = 0; x < OUT_W; x += 2) {
+            int m = std::max(std::max(m_above[x], m_below[x]), m_other[x]);
+            m = std::max(m, std::max(std::max((int)m_above[x + 1], (int)m_below[x + 1]), (int)m_other[x + 1]));
+            // 0 = still: the other field's line; 256 = moving: the average.
+            int w = std::clamp((m - STILL) * 256 / (MOVING - STILL), 0, 256);
+            // Where the other field's line says nothing the average does not
+            // (a flat area), the average it is: it carries half the noise, and
+            // two fields' noise on alternate rows shows as fine stripes.
+            const int a0 = (above[2 * x] + below[2 * x] + 1) >> 1;
+            const int a1 = (above[2 * x + 2] + below[2 * x + 2] + 1) >> 1;
+            const int detail = std::max(std::abs((int)other[2 * x] - a0), std::abs((int)other[2 * x + 2] - a1));
+            const int keep = std::clamp((detail - FLAT) * 256 / (DETAIL - FLAT), 0, 256);
+            w = 256 - ((256 - w) * keep >> 8);
+            for (int k = 0; k < 4; k++) {
+                const int avg = (above[2 * x + k] + below[2 * x + k] + 1) >> 1;
+                out[2 * x + k] = (uint8_t)((avg * w + other[2 * x + k] * (256 - w) + 128) >> 8);
+            }
+        }
+    }
+
+    // The field's line number out_line / 2, as pixels in `cur`, into the picture.
+    inline void place_row(const uint8_t* cur) {
+        const size_t rb = (size_t)OUT_W * 2;
+        uint8_t* dst = frame_yuv.data();
+        const int r = out_line / 2;
+        if (parity_known && !line_double && r < FIELD_ROWS) {
+            const int p = field_lower, q = 1 - p;
+            uint8_t* mine = field_rows[p].data() + (size_t)r * rb;
+            uint8_t* moved = field_moved[p].data() + (size_t)r * OUT_W;
+            movement(cur, mine, moved);
+            std::memcpy(mine, cur, rb);
+            const int y = 2 * r + p;
+            std::memcpy(dst + (size_t)y * rb, cur, rb);
+            // The row below is this line too until the next line of the field comes.
+            if (y + 1 < OUT_H) std::memcpy(dst + (size_t)(y + 1) * rb, cur, rb);
+            if (y > 0) {
+                uint8_t* mid = dst + (size_t)(y - 1) * rb;
+                if (r == 0) {
+                    std::memcpy(mid, cur, rb);
+                } else {
+                    // Row y - 1 is the other field's line r (upper field, when this is the lower) or r - 1.
+                    const int ro = (p == 1) ? r : r - 1;
+                    between(mid, field_rows[p].data() + (size_t)(r - 1) * rb, cur,
+                            field_rows[q].data() + (size_t)ro * rb,
+                            field_moved[p].data() + (size_t)(r - 1) * OUT_W, moved,
+                            field_moved[q].data() + (size_t)ro * OUT_W);
+                }
+            }
+            if (cur != row_prev) std::memcpy(row_prev, cur, rb);
+            return;
+        }
+        std::memcpy(dst + (size_t)(2 * r) * rb, cur, rb);
+        std::memcpy(dst + (size_t)(2 * r + 1) * rb, cur, rb);
+        if (cur != row_prev) std::memcpy(row_prev, cur, rb);
+    }
+
     inline uint8_t line_flags(bool colour, bool repeated) const {
         uint8_t f = 0;
         if (diag && diag->sync_locked) f |= LineSender::F_SYNC;
         if (vsync_locked) f |= LineSender::F_VERTICAL;
         if (colour) f |= LineSender::F_COLOUR;
         if (repeated) f |= LineSender::F_REPEATED;
+        if (parity_known) f |= (uint8_t)(LineSender::F_PARITY | (field_lower ? LineSender::F_LOWER : 0));
         return f;
     }
     // What ended the picture last sent (frame log): 1 vertical sync found,
     // 2 best-effort count of samples, 3 time-out waiting for a vertical sync.
     int last_boundary_kind = 0;
+    uint64_t last_field_samples = 0;   // samples from the boundary before to this one
 
     alignas(64) float Y_line[MAX_LINE_SAMPS];
     alignas(64) float U_line[MAX_LINE_SAMPS];
@@ -1653,6 +1771,10 @@ struct NtscDecoder {
         fsc_norm = (float)(FSC / fs_vid);
         noise_variance = 0.005f;
         frame_yuv.resize((size_t)OUT_W * OUT_H * 2);
+        for (int f = 0; f < 2; f++) {
+            field_rows[f].assign((size_t)OUT_W * 2 * FIELD_ROWS, 0);
+            field_moved[f].assign((size_t)OUT_W * FIELD_ROWS, 255);   // nothing is known to be still yet
+        }
         // NTSC has exactly 525 lines per two interlaced fields.  Accumulating
         // samples (rather than noisy DPLL line counts) gives a stable 59.94 Hz
         // best-effort output cadence when vertical sync is unusable.
@@ -1769,9 +1891,10 @@ struct NtscDecoder {
             const uint64_t t_emit = now_ns();
             const double age_first = frame_last_ns ? (double)(t_emit - frame_first_ns) * 1.0e-6 : 0.0;
             const double age_last = frame_last_ns ? (double)(t_emit - frame_last_ns) * 1.0e-6 : 0.0;
-            std::fprintf(frame_log_f, "%d,%.4f,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%.2f,%.2f,%d\n",
+            std::fprintf(frame_log_f, "%d,%.4f,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%.2f,%.2f,%d,%.3f,%llu\n",
                          frames_seen, now_s, ok, bad, missed, vhalf, out_line, dpll_e, nest, locked,
-                         age_first, age_last, last_boundary_kind);
+                         age_first, age_last, last_boundary_kind, dpll ? dpll->vsync_phi : 0.0f,
+                         (unsigned long long)last_field_samples);
             std::fflush(frame_log_f);
             if (dpll) {
                 dpll->cur_frame_h_ok = 0;
@@ -1835,11 +1958,20 @@ struct NtscDecoder {
             if (raster_complete) {
                 if (forced_boundary && diag) diag->forced_frames++;
                 last_boundary_kind = valid_vsync ? 1 : (sync_timeout ? 3 : 2);
+                last_field_samples = samples_since_v;
                 emit_frame();
             } else if (out_line > 0 && diag) {
                 diag->short_fields++;
             }
             if (lines && out_line > 0) lines->end_field(out_line / 2, line_flags(false, false), cur_arrival_ns);
+            if (valid_vsync && dpll) {
+                const float ph = dpll->vsync_phi;
+                const bool at_line_start = ph < 0.25f || ph > 0.75f;
+                field_lower = (at_line_start != swap_fields) ? 0 : 1;
+                parity_known = true;
+            } else {
+                parity_known = false;
+            }
             out_line = 0;
             lines_since_v = 0;
             if (best_effort_boundary && !sync_timeout) {
@@ -1878,14 +2010,9 @@ struct NtscDecoder {
         // is deliberately disabled in acquisition/static mode so weak or
         // absent channels continue to show fresh best-effort video/noise.
         if (reliable_hsync && !timing_stable && out_line < OUT_H) {
-            const size_t row_bytes = (size_t)OUT_W * 2u;
-            uint8_t* dst = frame_yuv.data();
             if (out_line >= 2) {
-                const uint8_t* previous = dst + (size_t)(out_line - 2) * row_bytes;
-                std::memcpy(dst + (size_t)out_line * row_bytes, previous, row_bytes);
-                std::memcpy(dst + (size_t)(out_line + 1) * row_bytes, previous, row_bytes);
-                if (lines) lines->line(out_line / 2, line_flags(false, true), cur_arrival_ns,
-                                       dst + (size_t)out_line * row_bytes);
+                place_row(row_prev);
+                if (lines) lines->line(out_line / 2, line_flags(false, true), cur_arrival_ns, row_prev);
             }
             out_line += 2;
 
@@ -2227,8 +2354,6 @@ struct NtscDecoder {
 #endif
 
         if (out_line < OUT_H) {
-            uint8_t* dst = frame_yuv.data();
-
             // Each pixel from where it falls in this line's samples, the line's
             // own start_frac taken off so that every line's pixels are at the
             // same place in the picture. Between samples: a cubic through four
@@ -2256,8 +2381,7 @@ struct NtscDecoder {
                 vpix[x >> 1] = V_line[i0] + (V_line[i0 + 1] - V_line[i0]) * f;
             }
 
-            uint8_t* row0 = dst + (size_t)out_line * OUT_W * 2;
-            uint8_t* row1 = row0 + (size_t)OUT_W * 2;
+            uint8_t* row0 = row_cur;
             int x = 0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
             const float32x4_t v_y_off = vdupq_n_f32(16.0f);
@@ -2276,21 +2400,20 @@ struct NtscDecoder {
                 yuyv.val[3] = to_u8(vaddq_f32(vld1q_f32(&vpix[x >> 1]), v_uv_off),
                                     vaddq_f32(vld1q_f32(&vpix[(x >> 1) + 4]), v_uv_off));
                 vst4_u8(row0 + x * 2, yuyv);
-                vst4_u8(row1 + x * 2, yuyv);
             }
 #endif
             for (; x < OUT_W; x += 2) {
-                row0[x * 2 + 0] = row1[x * 2 + 0] = u8_sat(16 + (int)std::lrintf(ypix[x]));
-                row0[x * 2 + 1] = row1[x * 2 + 1] = u8_sat(128 + (int)std::lrintf(upix[x >> 1]));
-                row0[x * 2 + 2] = row1[x * 2 + 2] = u8_sat(16 + (int)std::lrintf(ypix[x + 1]));
-                row0[x * 2 + 3] = row1[x * 2 + 3] = u8_sat(128 + (int)std::lrintf(vpix[x >> 1]));
+                row0[x * 2 + 0] = u8_sat(16 + (int)std::lrintf(ypix[x]));
+                row0[x * 2 + 1] = u8_sat(128 + (int)std::lrintf(upix[x >> 1]));
+                row0[x * 2 + 2] = u8_sat(16 + (int)std::lrintf(ypix[x + 1]));
+                row0[x * 2 + 3] = u8_sat(128 + (int)std::lrintf(vpix[x >> 1]));
             }
+            if (lines) lines->line(out_line / 2, line_flags(!no_color && color_valid, false), cur_arrival_ns, row_cur);
+            place_row(row_cur);
             // This line is now "the line before" for the comb.
             c_flip ^= 1;
             c_prev_frac = start_frac;
             c_prev_valid = true;
-            if (lines) lines->line(out_line / 2, line_flags(!no_color && color_valid, false), cur_arrival_ns,
-                                   dst + (size_t)out_line * OUT_W * 2);
             out_line += 2;
         }
     }
@@ -2466,6 +2589,8 @@ int main(int argc, char** argv) {
         std::atomic<uint64_t> signal_generation{0};
         NtscDecoder ntsc(no_color, &diag, flush_frames, hue_deg, saturation, fs_vid);
         ntsc.tune_request_mhz = &tune_request_mhz;
+        ntsc.swap_fields = has_arg(argc, argv, "--swap_fields");
+        ntsc.line_double = has_arg(argc, argv, "--line_double");
         LineSender line_sender;
         if (!line_udp.empty()) {
             std::string err;
@@ -2500,7 +2625,7 @@ int main(int argc, char** argv) {
         if (!frame_log_path.empty()) {
             frame_log_f = std::fopen(frame_log_path.c_str(), "w");
             if (frame_log_f) {
-                std::fprintf(frame_log_f, "frame,time,h_ok,h_bad,h_missed,v_half,lines,dpll_err,n_est,locked,age_first_ms,age_last_ms,boundary\n");
+                std::fprintf(frame_log_f, "frame,time,h_ok,h_bad,h_missed,v_half,lines,dpll_err,n_est,locked,age_first_ms,age_last_ms,boundary,vsync_phase,field_samples\n");
                 ntsc.frame_log_f = frame_log_f;
                 ntsc.t_epoch = std::chrono::steady_clock::now();
                 std::cerr << "  frame_log = " << frame_log_path << "\n";
