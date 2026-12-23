@@ -4,9 +4,17 @@
 //        -std=c++17 -pthread ntsc_demod.cpp -o quadrf-ntsc-demod -lSoapySDR
 // Efficient NTSC (composite) over FM demodulator using SoapySDR IQ input.
 // Focus: simple, robust steady-state decode on Raspberry Pi 5 (ARMv8 + NEON).
+//
+// Off-line work: --iq_file replays a recording made with quadrf-ntsc-iqrec
+// instead of opening the radio. To build on a machine without SoapySDR (file
+// input only), add -DNTSC_NO_SOAPY and leave out -lSoapySDR.
 
+#ifndef NTSC_NO_SOAPY
 #include <SoapySDR/Device.hpp>
 #include <SoapySDR/Formats.hpp>
+#else
+#define SOAPY_SDR_TIMEOUT (-1)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -112,6 +120,11 @@ static void usage() {
         << "  --dump_nlines <n>        Lines to write after lock (default: 32)\n"
         << "  --dump_stop              Exit when dump quotas are filled\n"
         << "  --duration <s>           Stop after this many seconds\n"
+        << "  --iq_file <path>         Decode a quadrf-ntsc-iqrec recording (int16 I,Q at --rate)\n"
+        << "                           instead of the radio. Every sample and picture is kept,\n"
+        << "                           as fast as the machine allows.\n"
+        << "  --iq_pace                With --iq_file: play it at its real speed, and drop when\n"
+        << "                           behind as with the radio (for timing measurements)\n"
         << "  --help                   Show this\n"
         << "\n"
         << "PPM stills: --dump_ppm DIR --dump_after 8 --dump_count N --duration S\n"
@@ -292,6 +305,18 @@ struct NeonFir7 {
 
 static inline uint8_t u8_sat(int v) { return (uint8_t)std::clamp(v, 0, 255); }
 
+static inline uint64_t now_ns() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// When a block of samples was handed to this program, for the age of a picture.
+// end: count of composite-video samples queued up to and including this block.
+struct BlockStamp {
+    uint64_t end;
+    uint64_t t_ns;
+};
+
 // --------------------------
 // NTSC constants
 // --------------------------
@@ -379,6 +404,24 @@ struct Diag {
 
     std::atomic<uint64_t> t_rx_ns{0}, t_fm_ns{0}, t_decim_ns{0}, t_pre_ns{0}, t_ntsc_ns{0};
 
+    // Age of each picture when it left this program: from the moment the
+    // samples of its first and of its last line were handed to this program
+    // (the return of the read that brought them) until the picture was written
+    // out. Not counted: the time samples spent in the driver before that read,
+    // and everything after the write (encoder, network, display).
+    std::atomic<uint64_t> age_first_sum_ns{0}, age_last_sum_ns{0};
+    std::atomic<uint64_t> age_first_max_ns{0}, age_last_max_ns{0}, age_frames{0};
+
+    void note_age(uint64_t first_ns, uint64_t last_ns) {
+        age_first_sum_ns.fetch_add(first_ns, std::memory_order_relaxed);
+        age_last_sum_ns.fetch_add(last_ns, std::memory_order_relaxed);
+        uint64_t m = age_first_max_ns.load(std::memory_order_relaxed);
+        while (m < first_ns && !age_first_max_ns.compare_exchange_weak(m, first_ns, std::memory_order_relaxed)) {}
+        m = age_last_max_ns.load(std::memory_order_relaxed);
+        while (m < last_ns && !age_last_max_ns.compare_exchange_weak(m, last_ns, std::memory_order_relaxed)) {}
+        age_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void print(double fs_iq, double wall_s, double interval_s,
                double proc_samps_per_s) {
         float snap_fm_peak = 0.0f;
@@ -419,6 +462,12 @@ struct Diag {
         const uint64_t retunes = retune_count.exchange(0, std::memory_order_relaxed);
         const uint64_t retune_errors = retune_failures.exchange(0, std::memory_order_relaxed);
         const double retune_ms = (double)last_retune_ns.load(std::memory_order_relaxed) * 1.0e-6;
+        const uint64_t age_n = age_frames.exchange(0, std::memory_order_relaxed);
+        const double age_div = age_n ? 1.0e-6 / (double)age_n : 0.0;
+        const double age_first_ms = (double)age_first_sum_ns.exchange(0, std::memory_order_relaxed) * age_div;
+        const double age_last_ms = (double)age_last_sum_ns.exchange(0, std::memory_order_relaxed) * age_div;
+        const double age_first_max_ms = (double)age_first_max_ns.exchange(0, std::memory_order_relaxed) * 1.0e-6;
+        const double age_last_max_ms = (double)age_last_max_ns.exchange(0, std::memory_order_relaxed) * 1.0e-6;
 
         std::cerr
             << "[diag] wall=" << wall_s << "s  proc=" << proc_samps_per_s / 1e6 << " Msps  "
@@ -432,6 +481,8 @@ struct Diag {
             << " (" << forced_frames.load() << " forced, " << short_fields.load()
             << " short rejected, " << dropped_frames.load() << " dropped)"
             << "  display_q=" << display_level << "/" << display_high << "  v_sync=" << vsync_like.load() << "\n"
+            << "       age: first line " << age_first_ms << " ms (max " << age_first_max_ms
+            << ")  last line " << age_last_ms << " ms (max " << age_last_max_ms << ")  pictures=" << age_n << "\n"
             << "       retune+=" << retunes << "  retune_err+=" << retune_errors
             << "  last_retune=" << retune_ms << " ms\n"
             << "       h_ok=" << hsync_ok.load() << "  h_bad=" << hsync_bad.load()
@@ -500,6 +551,12 @@ struct Diag {
                 is_mono,
                 wall_s
             );
+            std::fprintf(sf,
+                "age_first_ms=%.2f\n"
+                "age_last_ms=%.2f\n"
+                "age_first_max_ms=%.2f\n"
+                "age_last_max_ms=%.2f\n",
+                age_first_ms, age_last_ms, age_first_max_ms, age_last_max_ms);
             std::fclose(sf);
             if (std::strcmp(final_path, "/dev/shm/quadrf-ntsc-status") == 0) {
                 std::rename("/dev/shm/quadrf-ntsc-status.tmp", "/dev/shm/quadrf-ntsc-status");
@@ -1236,6 +1293,13 @@ struct DisplayWorker {
     int flush_frames = 0;
     int frames_since_flush = 0;
     Diag* diag = nullptr;
+    // When each queued picture's first and last lines were handed to this
+    // program (see Diag::note_age). 0 = not known.
+    uint64_t t_first[QUEUE_CAP] = {0, 0, 0, 0};
+    uint64_t t_last[QUEUE_CAP] = {0, 0, 0, 0};
+    // Off-line decoding of a recording: wait for the reader of stdout instead
+    // of dropping a picture, so the output does not depend on its speed.
+    bool lossless = false;
 
     DisplayWorker(int flushN, Diag* d) : flush_frames(flushN), diag(d) {
         for (auto& buf : bufs) {
@@ -1260,7 +1324,8 @@ struct DisplayWorker {
                     continue;
                 }
 
-                auto& buf = bufs[current_tail & (QUEUE_CAP - 1)];
+                const size_t slot = (size_t)(current_tail & (QUEUE_CAP - 1));
+                auto& buf = bufs[slot];
                 const size_t frame_size = buf.size();
                 size_t written = std::fwrite(buf.data(), 1, frame_size, stdout);
                 if (written == frame_size) {
@@ -1269,7 +1334,13 @@ struct DisplayWorker {
                         std::fflush(stdout);
                         frames_since_flush = 0;
                     }
-                    if (diag) diag->frames_out++;
+                    if (diag) {
+                        diag->frames_out++;
+                        if (t_last[slot] != 0) {
+                            const uint64_t t_out = now_ns();
+                            diag->note_age(t_out - t_first[slot], t_out - t_last[slot]);
+                        }
+                    }
                 }
 
                 const uint64_t next_tail = current_tail + 1;
@@ -1288,9 +1359,13 @@ struct DisplayWorker {
         if (th.joinable()) th.join();
     }
 
-    inline void submit(std::vector<uint8_t>& yuv) {
+    inline void submit(std::vector<uint8_t>& yuv, uint64_t first_ns, uint64_t last_ns) {
         uint64_t current_head = head.load(std::memory_order_relaxed);
         uint64_t current_tail = tail.load(std::memory_order_acquire);
+        while (lossless && current_head - current_tail >= QUEUE_CAP) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            current_tail = tail.load(std::memory_order_acquire);
+        }
         if (current_head - current_tail >= QUEUE_CAP) {
             // Downstream display consumer (mpv/pipe) is lagging behind real-time.
             // Drop this display frame to guarantee the real-time DSP consumer thread NEVER stalls!
@@ -1301,6 +1376,8 @@ struct DisplayWorker {
         // All vectors have the same fixed size. Swapping ownership avoids a
         // 614,400-byte copy while four slots absorb short X11 scheduling stalls.
         bufs[current_head & (QUEUE_CAP - 1)].swap(yuv);
+        t_first[current_head & (QUEUE_CAP - 1)] = first_ns;
+        t_last[current_head & (QUEUE_CAP - 1)] = last_ns;
         const uint64_t next_head = current_head + 1;
         head.store(next_head, std::memory_order_release);
 
@@ -1357,6 +1434,14 @@ struct NtscDecoder {
     LineDpll* dpll = nullptr;
     FILE* frame_log_f = nullptr;
     std::chrono::steady_clock::time_point t_epoch;
+
+    // Picture age (Diag::note_age). cur_arrival_ns: when the samples now being
+    // decoded were handed to this program; set by the consumer loop.
+    uint64_t cur_arrival_ns = 0;
+    uint64_t frame_first_ns = 0, frame_last_ns = 0;
+    // What ended the picture last sent (frame log): 1 vertical sync found,
+    // 2 best-effort count of samples, 3 time-out waiting for a vertical sync.
+    int last_boundary_kind = 0;
 
     alignas(64) float Y_line[MAX_LINE_SAMPS];
     alignas(64) float U_line[MAX_LINE_SAMPS];
@@ -1543,8 +1628,13 @@ struct NtscDecoder {
             float dpll_e = diag ? diag->dpll_err : 0.0f;
             float nest = dpll ? dpll->N_est : 0.0f;
             int locked = dpll ? (dpll->is_locked ? 1 : 0) : (diag ? (diag->lock == 1 ? 1 : 0) : 0);
-            std::fprintf(frame_log_f, "%d,%.4f,%d,%d,%d,%d,%d,%.3f,%.3f,%d\n",
-                         frames_seen, now_s, ok, bad, missed, vhalf, out_line, dpll_e, nest, locked);
+            // Age of the picture's first and last line, here where it is finished.
+            const uint64_t t_emit = now_ns();
+            const double age_first = frame_last_ns ? (double)(t_emit - frame_first_ns) * 1.0e-6 : 0.0;
+            const double age_last = frame_last_ns ? (double)(t_emit - frame_last_ns) * 1.0e-6 : 0.0;
+            std::fprintf(frame_log_f, "%d,%.4f,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%.2f,%.2f,%d\n",
+                         frames_seen, now_s, ok, bad, missed, vhalf, out_line, dpll_e, nest, locked,
+                         age_first, age_last, last_boundary_kind);
             std::fflush(frame_log_f);
             if (dpll) {
                 dpll->cur_frame_h_ok = 0;
@@ -1555,7 +1645,11 @@ struct NtscDecoder {
         }
 
         if (write_stdout && display) {
-            display->submit(frame_yuv);
+            display->submit(frame_yuv, frame_first_ns, frame_last_ns);
+        } else if (diag && frame_last_ns != 0) {
+            // Nothing is written out: the picture is finished here.
+            const uint64_t t_out = now_ns();
+            diag->note_age(t_out - frame_first_ns, t_out - frame_last_ns);
         }
     }
 
@@ -1603,6 +1697,7 @@ struct NtscDecoder {
             // timing, but the incomplete raster is never exposed.
             if (raster_complete) {
                 if (forced_boundary && diag) diag->forced_frames++;
+                last_boundary_kind = valid_vsync ? 1 : (sync_timeout ? 3 : 2);
                 emit_frame();
             } else if (out_line > 0 && diag) {
                 diag->short_fields++;
@@ -1628,6 +1723,8 @@ struct NtscDecoder {
 
         lines_since_v++;
         if (lines_since_v <= 17 || out_line >= OUT_H) return;
+        if (out_line == 0) frame_first_ns = cur_arrival_ns;   // the picture's first line
+        frame_last_ns = cur_arrival_ns;                       // ... and, in the end, its last
 
         // Do not let a transient line-lock indication contaminate video levels.
         // The field log showed sync_level moving from about -0.9 to -0.1 during
@@ -2127,11 +2224,14 @@ int main(int argc, char** argv) {
     int dump_nlines = (int)get_i64(argc, argv, "--dump_nlines", 32);
     bool dump_stop = has_arg(argc, argv, "--dump_stop");
     double duration = get_dbl(argc, argv, "--duration", 0.0);
+    const std::string iq_file = get_str(argc, argv, "--iq_file", "");
+    const bool iq_pace = has_arg(argc, argv, "--iq_pace");
 
     long long bytes_per_line = get_i64(argc, argv, "--bytes_per_line", -1);
     long long lines = get_i64(argc, argv, "--lines", -1);
     long long dt = get_i64(argc, argv, "--dt", -1);
 
+#ifndef NTSC_NO_SOAPY
     SoapySDR::Kwargs args;
     if (!driver.empty()) args["driver"] = driver;
     if (!serial.empty()) args["serial"] = serial;
@@ -2151,39 +2251,67 @@ int main(int argc, char** argv) {
     if (bytes_per_line > 0) args["bytes_per_line"] = std::to_string(bytes_per_line);
     if (lines > 0)          args["lines"] = std::to_string(lines);
     if (dt > 0)             args["dt"] = std::to_string(dt);
+#endif
 
     try {
-        SoapySDR::Device* dev = SoapySDR::Device::make(args);
-        if (!dev) { std::cerr << "SoapySDR::Device::make failed.\n"; return 1; }
+        // A recording replaces the radio altogether: nothing is opened or tuned.
+        FILE* iq_f = nullptr;
+        if (!iq_file.empty()) {
+            iq_f = std::fopen(iq_file.c_str(), "rb");
+            if (!iq_f) { std::cerr << "cannot read " << iq_file << "\n"; return 1; }
+        }
+        // Off line, keep every sample and every picture; played at real speed
+        // (--iq_pace) or from the radio, drop when behind.
+        const bool lossless = iq_f && !iq_pace;
 
-        if (freq > 0.0) dev->setFrequency(SOAPY_SDR_RX, chan, freq);
-        dev->setSampleRate(SOAPY_SDR_RX, chan, rate);
-        if (bw > 0.0) dev->setBandwidth(SOAPY_SDR_RX, chan, bw);
-        if (gain >= 0.0) dev->setGain(SOAPY_SDR_RX, chan, gain);
-        if (!antenna.empty()) dev->setAntenna(SOAPY_SDR_RX, chan, antenna);
+#ifndef NTSC_NO_SOAPY
+        SoapySDR::Device* dev = nullptr;
+        SoapySDR::Stream* stream = nullptr;
+        bool stream_active = false;
+        if (!iq_f) {
+            dev = SoapySDR::Device::make(args);
+            if (!dev) { std::cerr << "SoapySDR::Device::make failed.\n"; return 1; }
 
-        if (!bypass_iir.empty()) dev->writeSetting("bypass_iir", bypass_iir);
+            if (freq > 0.0) dev->setFrequency(SOAPY_SDR_RX, chan, freq);
+            dev->setSampleRate(SOAPY_SDR_RX, chan, rate);
+            if (bw > 0.0) dev->setBandwidth(SOAPY_SDR_RX, chan, bw);
+            if (gain >= 0.0) dev->setGain(SOAPY_SDR_RX, chan, gain);
+            if (!antenna.empty()) dev->setAntenna(SOAPY_SDR_RX, chan, antenna);
 
-        SoapySDR::Stream* stream = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32, {(long unsigned int)chan});
-        if (!stream) {
-            std::cerr << "setupStream failed.\n";
-            SoapySDR::Device::unmake(dev);
+            if (!bypass_iir.empty()) dev->writeSetting("bypass_iir", bypass_iir);
+
+            stream = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32, {(long unsigned int)chan});
+            if (!stream) {
+                std::cerr << "setupStream failed.\n";
+                SoapySDR::Device::unmake(dev);
+                return 1;
+            }
+
+            int activate_rc = dev->activateStream(stream);
+            if (activate_rc != 0) {
+                std::cerr << "activateStream failed: " << activate_rc << "\n";
+                dev->closeStream(stream);
+                SoapySDR::Device::unmake(dev);
+                return 1;
+            }
+            stream_active = true;
+        }
+#else
+        if (!iq_f) {
+            std::cerr << "Built without SoapySDR: give a recording with --iq_file.\n";
             return 1;
         }
-
-        int activate_rc = dev->activateStream(stream);
-        if (activate_rc != 0) {
-            std::cerr << "activateStream failed: " << activate_rc << "\n";
-            dev->closeStream(stream);
-            SoapySDR::Device::unmake(dev);
-            return 1;
-        }
-        bool stream_active = true;
+#endif
 
         double fs_vid = rate / 2.0;
         VideoTiming timing(fs_vid);
 
-        std::cerr << "SoapySDR RX started (CF32)\n";
+        if (iq_f) {
+            std::cerr << "Decoding recording " << iq_file
+                      << (iq_pace ? " at real speed\n" : " (every sample and picture kept)\n");
+        } else {
+            std::cerr << "SoapySDR RX started (CF32)\n";
+        }
         std::cerr << "  rate(iq)  = " << rate << "\n";
         std::cerr << "  rate(vid) = " << fs_vid << "\n";
         std::cerr << "  no_color  = " << (no_color ? "true" : "false") << "\n";
@@ -2206,6 +2334,7 @@ int main(int argc, char** argv) {
             fcntl(fileno(stdout), F_SETPIPE_SZ, 1048576);
 #endif
             ntsc.display = std::make_unique<DisplayWorker>(flush_frames, &diag);
+            ntsc.display->lossless = lossless;
         }
         std::cerr << "  stdout    = " << (write_stdout ? "enabled (decoupled async non-blocking)" : "disabled (TTY/dump_ppm/suppressed)") << "\n";
 
@@ -2220,7 +2349,7 @@ int main(int argc, char** argv) {
         if (!frame_log_path.empty()) {
             frame_log_f = std::fopen(frame_log_path.c_str(), "w");
             if (frame_log_f) {
-                std::fprintf(frame_log_f, "frame,time,h_ok,h_bad,h_missed,v_half,lines,dpll_err,n_est,locked\n");
+                std::fprintf(frame_log_f, "frame,time,h_ok,h_bad,h_missed,v_half,lines,dpll_err,n_est,locked,age_first_ms,age_last_ms,boundary\n");
                 ntsc.frame_log_f = frame_log_f;
                 ntsc.t_epoch = std::chrono::steady_clock::now();
                 std::cerr << "  frame_log = " << frame_log_path << "\n";
@@ -2237,6 +2366,10 @@ int main(int argc, char** argv) {
         // queueing IQ added two 229 MB/s memory copies with no useful feature.
         // video_queue holds ~36.6 ms of decimated composite samples.
         SpscQueue<float> video_queue(524288);
+        // One entry per block read: when it arrived, and the count of composite
+        // samples queued up to its end. Lets the consumer date what it decodes.
+        SpscQueue<BlockStamp> stamp_queue(4096);
+        std::vector<int16_t> iq_raw(iq_f ? read_samps * 2 : 0);
         std::atomic<bool> running{true};
         g_stop_ptr = &running;
         std::signal(SIGINT, sig_handler);
@@ -2302,6 +2435,8 @@ int main(int argc, char** argv) {
             double diag_period = 1.0 / diag_hz;
             uint64_t samps_since = 0;
             uint64_t seen_signal_generation = signal_generation.load(std::memory_order_acquire);
+            uint64_t consumed_total = 0;
+            BlockStamp cur_stamp{0, 0};
 
             while (running.load(std::memory_order_relaxed) || video_queue.read_available() > 0) {
                 uint64_t generation = signal_generation.load(std::memory_order_acquire);
@@ -2324,6 +2459,12 @@ int main(int argc, char** argv) {
                 // Process in chunks to maintain cache warmth
                 size_t chunk = std::min(available, (size_t)8192);
                 video_queue.pop(consumer_buf, chunk);
+                // The block that the last sample of this chunk came in.
+                consumed_total += chunk;
+                while (cur_stamp.end < consumed_total && stamp_queue.read_available() > 0) {
+                    stamp_queue.pop(&cur_stamp, 1);
+                }
+                ntsc.cur_arrival_ns = cur_stamp.t_ns;
                 samps_since += chunk; 
 
                 // 4. PRE-PROCESSING
@@ -2392,6 +2533,8 @@ int main(int argc, char** argv) {
         bool reset_fm_on_next_read = false;
         int applied_freq_mhz = (freq > 0.0) ? (int)std::llround(freq / 1.0e6) : 0;
         auto t_start = std::chrono::steady_clock::now();
+        uint64_t iq_samples_played = 0, iq_samples_read = 0, iq_prefetched = 0;
+        uint64_t queued_total = 0;
         while (running.load(std::memory_order_relaxed)) {
             if (duration > 0.0) {
                 double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -2402,7 +2545,8 @@ int main(int argc, char** argv) {
             // handle that owns the stream. This replaces the old Lua-spawned
             // quadrf-jtag process, which could contend with SoapySDR and hang.
             int requested_mhz = tune_request_mhz.exchange(0, std::memory_order_acq_rel);
-            if (requested_mhz >= 4900 && requested_mhz <= 6000 &&
+#ifndef NTSC_NO_SOAPY
+            if (dev && requested_mhz >= 4900 && requested_mhz <= 6000 &&
                 requested_mhz != applied_freq_mhz) {
                 auto retune_start = std::chrono::steady_clock::now();
                 bool frequency_set = false;
@@ -2483,12 +2627,48 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#else
+            (void)requested_mhz; (void)applied_freq_mhz;
+#endif
 
             auto t_op_start = std::chrono::steady_clock::now();
-            void* buffs[] = {rxbuf.data()};
-            int flags = 0;
-            long long timeNs = 0;
-            int n = dev->readStream(stream, buffs, (int)read_samps, flags, timeNs, 100000);
+            int n = 0;
+            if (iq_f) {
+                // int16 I,Q pairs, the driver's float value times 32767.
+#ifdef __linux__
+                // Ask for the next stretch of the file ahead of time: a read that
+                // waits for the disk would show up as a late block when pacing.
+                if (iq_samples_read >= iq_prefetched) {
+                    constexpr off_t AHEAD = (off_t)64 << 20;
+                    const off_t pos = (off_t)(iq_samples_read * 4);
+                    ::posix_fadvise(fileno(iq_f), pos, 2 * AHEAD, POSIX_FADV_WILLNEED);
+                    iq_prefetched = iq_samples_read + (uint64_t)(AHEAD / 4);
+                }
+#endif
+                size_t got = std::fread(iq_raw.data(), 2 * sizeof(int16_t), read_samps, iq_f);
+                if (got == 0) break;                       // end of the recording
+                iq_samples_read += got;
+                constexpr float IQ_SCALE = 1.0f / 32767.0f;
+                for (size_t i = 0; i < got; i++) {
+                    rxbuf[i] = {(float)iq_raw[2 * i] * IQ_SCALE, (float)iq_raw[2 * i + 1] * IQ_SCALE};
+                }
+                n = (int)got;
+                if (iq_pace) {
+                    // Hand the block over when its last sample would have arrived.
+                    iq_samples_played += got;
+                    std::this_thread::sleep_until(t_start + std::chrono::duration_cast<
+                        std::chrono::steady_clock::duration>(std::chrono::duration<double>(
+                            (double)iq_samples_played / rate)));
+                }
+            } else {
+#ifndef NTSC_NO_SOAPY
+                void* buffs[] = {rxbuf.data()};
+                int flags = 0;
+                long long timeNs = 0;
+                n = dev->readStream(stream, buffs, (int)read_samps, flags, timeNs, 100000);
+#endif
+            }
+            const uint64_t t_block_ns = now_ns();
             diag.read_calls++;
             auto t_op_end = std::chrono::steady_clock::now();
             diag.t_rx_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2596,12 +2776,25 @@ int main(int argc, char** argv) {
             }
 
             size_t can_write = video_queue.write_available();
+            if (lossless) {
+                // Off line: wait for the decoder instead of dropping samples.
+                while (can_write < (size_t)nv && running.load(std::memory_order_relaxed)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    can_write = video_queue.write_available();
+                }
+            }
+            size_t keep = (size_t)nv;
             if (can_write < (size_t)nv) {
                 diag.queue_full_stalls.fetch_add(1, std::memory_order_relaxed);
-                int keep = (int)can_write;
-                if (keep > 0) video_queue.push(vidbuf.data(), (size_t)keep);
-            } else {
-                video_queue.push(vidbuf.data(), (size_t)nv);
+                keep = can_write;
+            }
+            if (keep > 0) {
+                // The stamp goes in first, so the decoder never meets samples
+                // it cannot date.
+                queued_total += keep;
+                BlockStamp stamp{queued_total, t_block_ns};
+                if (stamp_queue.write_available() > 0) stamp_queue.push(&stamp, 1);
+                video_queue.push(vidbuf.data(), keep);
             }
         }
 
@@ -2615,9 +2808,14 @@ int main(int argc, char** argv) {
             frame_log_f = nullptr;
         }
         
-        if (stream_active) dev->deactivateStream(stream);
-        dev->closeStream(stream);
-        SoapySDR::Device::unmake(dev);
+        if (iq_f) std::fclose(iq_f);
+#ifndef NTSC_NO_SOAPY
+        if (dev) {
+            if (stream_active) dev->deactivateStream(stream);
+            dev->closeStream(stream);
+            SoapySDR::Device::unmake(dev);
+        }
+#endif
         return 0;
 
     } catch (const std::exception& ex) {
