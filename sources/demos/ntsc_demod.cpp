@@ -112,6 +112,7 @@ static void usage() {
         << "  --no_dpll                Disable line DPLL (assume exact line timing)\n"
         << "  --no_color               Force grayscale\n"
         << "  --swap_fields            The two fields the other way up (a camera that sends them so)\n"
+        << "  --no_edge_colour         Keep the colour fringes beside sharp edges (on-screen text)\n"
         << "  --line_double            Every field line on two rows, as before, instead of each field on its own rows\n"
         << "  --stdout                 Force writing raw YUV to stdout (auto-disabled if stdout is a TTY)\n"
         << "  --no_stdout              Disable writing raw YUV to stdout\n"
@@ -1652,6 +1653,7 @@ struct NtscDecoder {
     int field_lower = 0;
     bool swap_fields = false;
     bool line_double = false;      // --line_double: the old way, for comparison
+    bool edge_colour = true;       // --no_edge_colour: leave the fringes beside sharp edges
     alignas(64) uint8_t row_cur[OUT_W * 2];
     alignas(64) uint8_t row_prev[OUT_W * 2];
     static constexpr int FIELD_ROWS = OUT_H / 2;
@@ -2447,6 +2449,32 @@ struct NtscDecoder {
                 vpix[x >> 1] = V_line[i0] + (V_line[i0 + 1] - V_line[i0]) * f;
             }
 
+            // Colour is sent in a narrow band and cannot change within a few
+            // pixels. Where brightness swings through most of its range that
+            // fast (the strokes of on-screen text, white with a black outline)
+            // what comes out of the colour band is brightness detail taken for
+            // colour: the fringes beside the letters. There the colour is
+            // faded out: fully where brightness spans 80 % of black to white
+            // within 4 pixels either side, not at all under 50 %.
+            if (colour_out && edge_colour) {
+                constexpr int PAIRS = OUT_W / 2;
+                float lo[PAIRS + 4], hi[PAIRS + 4];
+                for (int i = 0; i < PAIRS; i++) {
+                    lo[i + 2] = std::min(ypix[2 * i], ypix[2 * i + 1]);
+                    hi[i + 2] = std::max(ypix[2 * i], ypix[2 * i + 1]);
+                }
+                lo[0] = lo[1] = lo[2]; hi[0] = hi[1] = hi[2];
+                lo[PAIRS + 2] = lo[PAIRS + 3] = lo[PAIRS + 1]; hi[PAIRS + 2] = hi[PAIRS + 3] = hi[PAIRS + 1];
+                constexpr float FULL = 219.0f;   // black to white, in the units of ypix
+                for (int i = 0; i < PAIRS; i++) {
+                    const float mn = std::min(std::min(std::min(lo[i], lo[i + 1]), std::min(lo[i + 2], lo[i + 3])), lo[i + 4]);
+                    const float mx = std::max(std::max(std::max(hi[i], hi[i + 1]), std::max(hi[i + 2], hi[i + 3])), hi[i + 4]);
+                    const float keep = 1.0f - std::clamp(((mx - mn) - 0.5f * FULL) / (0.3f * FULL), 0.0f, 1.0f);
+                    upix[i] *= keep;
+                    vpix[i] *= keep;
+                }
+            }
+
             uint8_t* row0 = row_cur;
             int x = 0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -2657,6 +2685,7 @@ int main(int argc, char** argv) {
         ntsc.tune_request_mhz = &tune_request_mhz;
         ntsc.swap_fields = has_arg(argc, argv, "--swap_fields");
         ntsc.line_double = has_arg(argc, argv, "--line_double");
+        ntsc.edge_colour = !has_arg(argc, argv, "--no_edge_colour");
         LineSender line_sender;
         if (!line_udp.empty()) {
             std::string err;
