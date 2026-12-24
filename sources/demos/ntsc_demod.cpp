@@ -3027,6 +3027,7 @@ int main(int argc, char** argv) {
         uint64_t ag_count = 0, ag_clipped = 0;
         int ag_out = 0;      // tenths of a second in a row outside the 3 dB: above 0 too weak, under 0 too strong
         auto ag_since = std::chrono::steady_clock::now();
+        auto ag_read_back = ag_since;                    // when the gain register was last compared with rx_gain
 #ifndef NTSC_NO_SOAPY
         if (auto_gain && dev) {
             rx_gain = std::clamp(rx_gain, 0, 60);
@@ -3428,6 +3429,29 @@ int main(int argc, char** argv) {
                     diag.rx_gain.store(rx_gain, std::memory_order_relaxed);
                 }
                 diag.rx_level_cdb.store((int)std::lround(level * 100.0), std::memory_order_relaxed);
+
+                // The gain is only written when it is to change, so a write
+                // that did not take, or another program setting the gain,
+                // would leave it wrong for good, above all at the 60 dB end
+                // where nothing more is written (a run once showed 14 dB less
+                // noise than 60 dB gives). Every 2 s the register is read
+                // back and, if it differs, set again and reported.
+                if (auto_gain && std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - ag_read_back).count() >= 2.0) {
+                    ag_read_back = std::chrono::steady_clock::now();
+                    try {
+                        const unsigned reg = dev->readRegister("FPGA", 0x6A) & 0xFFu;
+                        if (reg != (unsigned)rx_gain) {
+                            std::cerr << "[gain] the receiver's gain register reads " << (reg & 0x7Fu) << " dB"
+                                      << ((reg & 0x80u) ? " with its own AGC on" : "") << ", not the "
+                                      << rx_gain << " dB set here: set again\n";
+                            dev->writeRegister("FPGA", 0x6A, (unsigned)rx_gain);
+                        }
+                    } catch (const std::exception& ex) {
+                        std::cerr << "[gain] cannot read the gain register back (" << ex.what() << "): not checked from here on\n";
+                        ag_read_back += std::chrono::hours(24 * 365);
+                    }
+                }
                 ag_power = 0.0;
                 ag_count = 0;
                 ag_clipped = 0;
