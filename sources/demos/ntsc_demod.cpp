@@ -114,6 +114,8 @@ static void usage() {
         << "  --no_dpll                Disable line DPLL (assume exact line timing)\n"
         << "  --no_color               Force grayscale\n"
         << "  --swap_fields            The two fields the other way up (a camera that sends them so)\n"
+        << "  --no_flywheel            Start a field at every vertical sync found, as before; the default\n"
+        << "                           keeps the 262.5-line count through fades and stray syncs\n"
         << "  --no_edge_colour         Keep the colour fringes beside sharp edges (on-screen text)\n"
         << "  --white <IRE>            White level, fixed (100 is the standard's; lower is brighter).\n"
         << "                           Default: measured from each field's highlights, 100 at least\n"
@@ -387,6 +389,8 @@ struct Diag {
     std::atomic<uint64_t> lines_out{0}, hsync_ok{0}, hsync_bad{0}, vsync_like{0}, frames_out{0};
     std::atomic<uint64_t> lock_drops{0}, phase_snaps{0}, level_rejects{0};
     std::atomic<uint64_t> forced_frames{0}, short_fields{0}, color_killed_lines{0};
+    std::atomic<uint64_t> fw_coasts{0}, fw_ignored{0};   // field flywheel: fields ended without a sync; syncs not believed
+    std::atomic<int> fw_lock{0};
     
     // Thread Health
     std::atomic<uint64_t> queue_full_stalls{0}, queue_empty_stalls{0};
@@ -502,6 +506,8 @@ struct Diag {
             << " (" << forced_frames.load() << " forced, " << short_fields.load()
             << " short rejected, " << dropped_frames.load() << " dropped)"
             << "  display_q=" << display_level << "/" << display_high << "  v_sync=" << vsync_like.load() << "\n"
+            << "       flywheel=" << fw_lock.load() << "  coasted=" << fw_coasts.load()
+            << "  ignored=" << fw_ignored.load() << "\n"
             << "       age: first line " << age_first_ms << " ms (max " << age_first_max_ms
             << ")  last line " << age_last_ms << " ms (max " << age_last_max_ms << ")  pictures=" << age_n << "\n"
             << "       gain=" << rx_gain.load(std::memory_order_relaxed) << " dB  level="
@@ -1822,6 +1828,30 @@ struct NtscDecoder {
     bool parity_known = false;
     int field_lower = 0;
     bool swap_fields = false;
+
+    // Field flywheel (--no_flywheel: off). A field lasts 262.5 lines. Once six
+    // vertical syncs in a row have come at that distance, the decoder goes by
+    // the count and no longer by each sync it thinks it sees: a sync that is
+    // not found (a fade) ends the field where it was due, with the field
+    // parity that was due, and one that turns up anywhere else is ignored.
+    // Without this a deep fade as the aircraft turns gave a picture started in
+    // the wrong place or cut short: the whole picture jumped. A sync the same
+    // one to three lines off for two fields running is followed, three strays
+    // a field apart are taken as a new signal, and after FW_COAST_MAX fields
+    // without a sync the decoder is back to taking whatever it finds.
+    bool flywheel = true;
+    static constexpr int FW_LOCK = 6, FW_TOL = 3, FW_COAST_MAX = 90;
+    int fw_good = 0;                    // syncs in a row at the right distance; FW_LOCK and more: locked
+    int fw_conf = 0;                    // fields the flywheel may still run without a sync
+    int fw_par = 0, fw_par_bad = 0;     // the parity of the field being decoded; measured parities against the count
+    bool fw_par_valid = false;
+    int fw_alt_votes = 0;               // above 0: the fields alternate (interlaced); under 0: they do not
+    int fw_seen[2] = {0, 0};
+    int64_t fw_len[2] = {0, 0};         // samples from one boundary to the next, by the parity of the field that then starts
+    int64_t fw_t = 0;                   // samples since the last boundary
+    bool fw_last_coast = false;         // the last boundary was the flywheel's own
+    uint64_t fw_abs = 0, fw_stray_abs = 0, fw_boundaries = 0, fw_obs_idx = 0;
+    int fw_stray_run = 0, fw_obs_off = 99;
     bool line_double = false;      // --line_double: the old way, for comparison
     bool edge_colour = true;       // --no_edge_colour: leave the fringes beside sharp edges
     alignas(64) uint8_t row_cur[OUT_W * 2];
@@ -2048,6 +2078,8 @@ struct NtscDecoder {
         out_line = 0;
         lines_since_v = 0;
         samples_since_v = 0;
+        fw_good = 0; fw_conf = 0; fw_seen[0] = fw_seen[1] = 0; fw_t = 0; fw_par_valid = false;
+        fw_last_coast = false; fw_stray_run = 0; fw_obs_off = 99; fw_par_bad = 0;
         vsync_locked = false;
         avg_burst_amp = 0.0f;
         std::memset(Y_line, 0, sizeof(Y_line));
@@ -2173,23 +2205,82 @@ struct NtscDecoder {
             diag->vertical_trusted = reliable_hsync ? 1 : 0;
             diag->sync_locked = (reliable_hsync && h_quality >= 0.70f) ? 1 : 0;
         }
-        if (!ln && (!is_vsync || !reliable_hsync)) return;
+        const bool fw_locked = flywheel && fw_good >= FW_LOCK;
+        if (!ln && (!is_vsync || (!reliable_hsync && !fw_locked))) return;
 
         update_controls();
 
         if (ln) {
             const int accounted = (orig_len > 0) ? orig_len : t.samp_per_line;
             samples_since_v += (uint64_t)std::max(1, accounted);
+            fw_t += std::max(1, accounted);
+            fw_abs += (uint64_t)std::max(1, accounted);
         }
 
-        const bool valid_vsync = is_vsync && reliable_hsync;
+        bool valid_vsync = is_vsync && reliable_hsync;
         const bool raster_complete = out_line >= OUT_H;
-        const bool best_effort_boundary = !reliable_hsync && raster_complete &&
-                                          samples_since_v >= nominal_field_samples;
-        const bool sync_timeout = samples_since_v >= sync_timeout_samples;
+        bool best_effort_boundary = !reliable_hsync && raster_complete &&
+                                    samples_since_v >= nominal_field_samples;
+        bool sync_timeout = samples_since_v >= sync_timeout_samples;
+        bool fw_coast = false;          // the flywheel ends this field on its own
+        bool fw_relock = false;         // strays a field apart: a new signal, start over
+        int fw_coast_late = 0;
+        int64_t fw_expected = 0;
+        if (fw_locked) {
+            const int64_t L = t.samp_per_line;
+            const int p_exp = (fw_alt_votes >= 0) ? 1 - fw_par : fw_par;
+            fw_expected = fw_len[p_exp];
+            best_effort_boundary = false;
+            sync_timeout = false;
+            bool take = false;
+            if (is_vsync) {
+                // Where this sync is, in lines from where one was due: before
+                // the boundary to come, or after one the flywheel already made.
+                const int64_t d = fw_t - fw_expected;
+                int off = 99;                                       // nowhere near
+                if (d >= -L / 2 && d <= L / 2) off = 0;
+                else if (d < 0 && d >= -(FW_TOL * L + L / 2)) off = -(int)((-d + L / 2) / L);
+                else if (fw_last_coast && fw_t >= 0 && fw_t <= FW_TOL * L + L / 2) off = (int)((fw_t + L / 2) / L);
+                const uint64_t idx = fw_boundaries + (off > 0 ? 0 : 1);
+                if (off == 0) {
+                    take = true;
+                    fw_obs_off = 0; fw_obs_idx = idx;
+                } else if (off != 99) {
+                    if (off == fw_obs_off && idx == fw_obs_idx + 1) {
+                        // The second field in a row with its sync the same few lines off: follow it.
+                        if (off < 0) {
+                            take = true;
+                        } else {
+                            lines_since_v = 0;                      // only blanked lines have gone by
+                            fw_t = 0;
+                            samples_since_v = 0;
+                            fw_last_coast = false;
+                        }
+                        fw_obs_off = 0; fw_obs_idx = idx;
+                    } else {
+                        fw_obs_off = off; fw_obs_idx = idx;
+                        if (diag) diag->fw_ignored++;
+                    }
+                } else if (reliable_hsync) {
+                    const int64_t gap = (int64_t)(fw_abs - fw_stray_abs);
+                    const bool a_field_on = fw_stray_run > 0 &&
+                        std::llabs(gap - (int64_t)nominal_field_samples) <= 3 * L / 2;
+                    fw_stray_run = a_field_on ? fw_stray_run + 1 : 1;
+                    fw_stray_abs = fw_abs;
+                    if (fw_stray_run >= 3) { take = true; fw_relock = true; fw_stray_run = 0; }
+                    else if (diag) diag->fw_ignored++;
+                } else if (diag) {
+                    diag->fw_ignored++;
+                }
+            }
+            valid_vsync = take;
+            // On its own only once a sync on time could no longer come: that
+            // is one line after it was due, which is made up for below.
+            if (!take && ln && fw_t > fw_expected + L / 2) fw_coast = true;
+        }
         const bool forced_boundary = best_effort_boundary || sync_timeout;
 
-        if (valid_vsync || forced_boundary) {
+        if (valid_vsync || forced_boundary || fw_coast) {
             // A zero-copy submit swaps in an older backing buffer. Publishing
             // fewer than 480 newly written rows would splice that old raster
             // below the new one: the horizontal black/stale "tear" seen during
@@ -2197,7 +2288,7 @@ struct NtscDecoder {
             // timing, but the incomplete raster is never exposed.
             if (raster_complete) {
                 if (forced_boundary && diag) diag->forced_frames++;
-                last_boundary_kind = valid_vsync ? 1 : (sync_timeout ? 3 : 2);
+                last_boundary_kind = valid_vsync ? 1 : fw_coast ? 4 : (sync_timeout ? 3 : 2);
                 last_field_samples = samples_since_v;
                 emit_frame();
             } else if (out_line > 0 && diag) {
@@ -2218,23 +2309,75 @@ struct NtscDecoder {
                 }
                 std::fill(white_hist, white_hist + WHITE_BINS, 0);
             }
+            int measured = -1;                                      // the parity this sync shows, if it is one
             if (valid_vsync && dpll) {
                 const float ph = dpll->vsync_phi;
                 const bool at_line_start = ph < 0.25f || ph > 0.75f;
-                field_lower = (at_line_start != swap_fields) ? 0 : 1;
+                measured = (at_line_start != swap_fields) ? 0 : 1;
+            }
+            if (fw_locked && !fw_relock) {
+                // By the count. A measured parity against it is believed only
+                // the third time running.
+                const int p_exp = (fw_alt_votes >= 0) ? 1 - fw_par : fw_par;
+                int par = p_exp;
+                if (!fw_coast && measured >= 0) {
+                    if (measured == p_exp) fw_par_bad = 0;
+                    else if (++fw_par_bad >= 3) { par = measured; fw_par_bad = 0; }
+                }
+                field_lower = par;
                 parity_known = true;
-            } else {
-                parity_known = false;
-            }
-            out_line = 0;
-            lines_since_v = 0;
-            if (best_effort_boundary && !sync_timeout) {
-                // Preserve sub-line overshoot. This naturally alternates the
-                // 262- and 263-line fields needed for the 262.5-line cadence.
-                samples_since_v -= nominal_field_samples;
-            } else {
+                if (fw_coast) {
+                    fw_t -= fw_expected;                            // keeps the cadence to the sample
+                    fw_coast_late = (int)((fw_t + t.samp_per_line / 2) / t.samp_per_line);
+                    fw_last_coast = true;
+                    if (diag) diag->fw_coasts++;
+                    if (--fw_conf <= 0) { fw_good = 0; fw_seen[0] = fw_seen[1] = 0; }
+                } else {
+                    fw_len[p_exp] += (fw_t - fw_len[p_exp]) / 8;
+                    fw_t = 0;
+                    fw_last_coast = false;
+                    fw_conf = std::min(fw_conf + 1, FW_COAST_MAX);
+                }
+                fw_par = par;
                 samples_since_v = 0;
+            } else {
+                // Not locked: every sync is taken, as before, and the cadence learnt.
+                if (measured >= 0) { field_lower = measured; parity_known = true; }
+                else parity_known = false;
+                if (flywheel) {
+                    const int64_t L = t.samp_per_line;
+                    if (valid_vsync && measured >= 0 && !fw_relock &&
+                        std::llabs(fw_t - (int64_t)nominal_field_samples) <= 3 * L / 2) {
+                        fw_len[measured] = fw_seen[measured] ? fw_len[measured] + (fw_t - fw_len[measured]) / 4 : fw_t;
+                        if (fw_seen[measured] < 100) fw_seen[measured]++;
+                        if (fw_par_valid) fw_alt_votes = std::clamp(fw_alt_votes + (measured != fw_par ? 1 : -1), -8, 8);
+                        if (++fw_good >= FW_LOCK) {
+                            if (fw_alt_votes >= 0 && !(fw_seen[0] && fw_seen[1])) fw_good = FW_LOCK - 1;
+                            else { fw_good = FW_LOCK; fw_conf = FW_LOCK; }
+                        }
+                    } else {
+                        fw_good = 0;
+                        fw_seen[0] = fw_seen[1] = 0;
+                    }
+                    if (measured >= 0) fw_par = measured;
+                    fw_par_valid = measured >= 0;
+                    fw_t = 0;
+                    fw_last_coast = false;
+                    fw_par_bad = 0;
+                    fw_obs_off = 99;
+                }
+                if (best_effort_boundary && !sync_timeout) {
+                    // Preserve sub-line overshoot. This naturally alternates the
+                    // 262- and 263-line fields needed for the 262.5-line cadence.
+                    samples_since_v -= nominal_field_samples;
+                } else {
+                    samples_since_v = 0;
+                }
             }
+            fw_boundaries++;
+            if (diag) diag->fw_lock.store((flywheel && fw_good >= FW_LOCK) ? 1 : 0, std::memory_order_relaxed);
+            out_line = 0;
+            lines_since_v = fw_coast ? fw_coast_late : 0;           // lines already gone by since the field was due to end
             // 2-line comb must not average field 2 against field 1's last line.
             std::memset(U_prev_raw, 0, sizeof(U_prev_raw));
             std::memset(V_prev_raw, 0, sizeof(V_prev_raw));
@@ -2896,6 +3039,7 @@ int main(int argc, char** argv) {
         NtscDecoder ntsc(no_color, &diag, flush_frames, hue_deg, saturation, fs_vid);
         ntsc.tune_request_mhz = &tune_request_mhz;
         ntsc.swap_fields = has_arg(argc, argv, "--swap_fields");
+        ntsc.flywheel = !has_arg(argc, argv, "--no_flywheel");
         ntsc.line_double = has_arg(argc, argv, "--line_double");
         ntsc.edge_colour = !has_arg(argc, argv, "--no_edge_colour");
         ntsc.white_fixed_ire = (float)std::clamp(get_dbl(argc, argv, "--white", 0.0), 0.0, 250.0);
