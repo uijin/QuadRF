@@ -3372,6 +3372,19 @@ int main(int argc, char** argv) {
         double ag_power = 0.0;
         uint64_t ag_count = 0, ag_clipped = 0;
         int ag_out = 0;      // tenths of a second in a row outside the 3 dB: above 0 too weak, under 0 too strong
+        // Overload. With the gain far too high for a strong signal this
+        // receiver does not clip: its output drops to what it gives with
+        // nothing connected, under its own noise. To the rules below that
+        // reads as too weak, and the gain stayed at 60 dB: a transmitter
+        // switched on beside the receiver gave no picture for 40 s, until its
+        // signal happened to dip. At 56 dB and more the receiver's noise alone
+        // is over -29 dBFS; a level under -34 there for two tenths of a second
+        // can only be this. The gain is then taken down 8 dB a tenth until
+        // something shows (or to 8 dB, when there was nothing after all).
+        constexpr int AG_CHOKE_GAIN = 56;
+        constexpr double AG_CHOKE_DBFS = -34.0;
+        int ag_choked = 0;       // tenths of a second in a row like that
+        bool ag_search = false;  // going down to find the signal
         auto ag_since = std::chrono::steady_clock::now();
         auto ag_read_back = ag_since;                    // when the gain register was last compared with rx_gain
 #ifndef NTSC_NO_SOAPY
@@ -3785,7 +3798,23 @@ int main(int argc, char** argv) {
                 const double level = 10.0 * std::log10(ag_power / (double)ag_count + 1e-12);
                 const double missing = auto_gain_dbfs - level;          // above 0: too weak
                 int step = 0;
-                if (ag_clipped * 200 > ag_count) {                      // over 0.5 % at full scale
+                if (!ag_search) {
+                    ag_choked = (rx_gain >= AG_CHOKE_GAIN && level < AG_CHOKE_DBFS) ? ag_choked + 1 : 0;
+                    if (ag_choked >= 2) {
+                        ag_search = true;
+                        ag_choked = 0;
+                        std::cerr << "[gain] level " << level << " dBFS at " << rx_gain
+                                  << " dB is under the receiver's own noise: overloaded, going down\n";
+                    }
+                }
+                if (ag_search) {
+                    if (level >= AG_CHOKE_DBFS || rx_gain <= 8) ag_search = false;   // found, or nothing there
+                    else step = -8;
+                    ag_out = 0;
+                }
+                if (ag_search) {
+                    // the step is set
+                } else if (ag_clipped * 200 > ag_count) {               // over 0.5 % at full scale
                     step = -6;
                     ag_out = 0;
                 } else if (missing > 3.0 || missing < -3.0) {
