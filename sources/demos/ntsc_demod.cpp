@@ -114,6 +114,9 @@ static void usage() {
         << "  --no_dpll                Disable line DPLL (assume exact line timing)\n"
         << "  --no_color               Force grayscale\n"
         << "  --swap_fields            The two fields the other way up (a camera that sends them so)\n"
+        << "  --hold_ms <ms>           A line that is plainly noise is not shown; the same line of the\n"
+        << "                           picture before stays, for this long at most (default 100; 0: off,\n"
+        << "                           every line is shown as received)\n"
         << "  --no_flywheel            Start a field at every vertical sync found, as before; the default\n"
         << "                           keeps the 262.5-line count through fades and stray syncs\n"
         << "  --no_edge_colour         Keep the colour fringes beside sharp edges (on-screen text)\n"
@@ -396,6 +399,7 @@ struct Diag {
     std::atomic<uint64_t> lines_out{0}, hsync_ok{0}, hsync_bad{0}, vsync_like{0}, frames_out{0};
     std::atomic<uint64_t> lock_drops{0}, phase_snaps{0}, level_rejects{0};
     std::atomic<uint64_t> forced_frames{0}, short_fields{0}, color_killed_lines{0};
+    std::atomic<uint64_t> held_lines{0};                 // lines not shown: the line of the picture before kept
     std::atomic<uint64_t> fw_coasts{0}, fw_ignored{0};   // field flywheel: fields ended without a sync; syncs not believed
     std::atomic<int> fw_lock{0};
     
@@ -535,7 +539,7 @@ struct Diag {
             << "  h_q=" << hsync_quality << "  v_trust=" << vertical_trusted
             << "  drops=" << lock_drops.load() << "  snaps=" << phase_snaps.load()
             << "  dpllE=" << dpll_err << "  level_rej=" << level_rejects.load()
-            << "  conceal=" << color_killed_lines.load() << "\n"
+            << "  conceal=" << color_killed_lines.load() << "  held=" << held_lines.load() << "\n"
             << "       FM_peak=" << snap_fm_peak << "  FM_DC=" << mean_fm << " (" << freq_offset_hz / 1e6 << " MHz)\n"
             << "       IQ_mag_min=" << snap_iq_mag_min << "  IQ_mag_avg=" << mean_mag
             << "  max_drop_samps=" << snap_max_dropout_len << "\n"
@@ -1962,6 +1966,20 @@ struct NtscDecoder {
     // The last lines of each field (0 upper, 1 lower), and for each pixel how
     // much its brightness differed from the picture before (0..255).
     std::vector<uint8_t> field_rows[2];
+    // Holding (--hold_ms, 0: off). A line that is plainly not picture (its
+    // timing lost, its sync pulse not where or what it should be, or nothing
+    // but noise on it) is not shown: the same line of the picture before
+    // stays, for as long as that line is no older than hold_fields fields of
+    // its own parity. A fade of some tens of milliseconds then leaves the
+    // picture standing where it used to flash to noise and bars; a signal
+    // gone for longer shows what is received, so that it can be seen to be
+    // gone. Lines held were before either repeated from the line above
+    // (bars down the picture) or shown as noise.
+    int hold_fields = 3;                       // 3 fields of one parity are 100 ms
+    static constexpr float HOLD_FAR = 0.3f;    // a sync-tip sample this far from the tip's level is noise;
+                                               // three in ten of them, and the line is
+    uint8_t field_age[2][OUT_H / 2];           // fields since each line was last fresh; 255: never
+    alignas(64) uint8_t row_hold[OUT_W * 2];
     std::vector<uint8_t> field_moved[2];
     // Below STILL a pixel counts as not having moved; above MOVING, as moving.
     // Between the two the row is blended. Noise alone must stay under STILL.
@@ -2017,6 +2035,7 @@ struct NtscDecoder {
             uint8_t* moved = field_moved[p].data() + (size_t)r * OUT_W;
             movement(cur, mine, moved);
             std::memcpy(mine, cur, rb);
+            field_age[p][r] = 0;
             const int y = 2 * r + p;
             std::memcpy(dst + (size_t)y * rb, cur, rb);
             // The row below is this line too until the next line of the field comes.
@@ -2143,6 +2162,7 @@ struct NtscDecoder {
         frame_yuv.resize((size_t)OUT_W * OUT_H * 2);
         for (int f = 0; f < 2; f++) {
             field_rows[f].assign((size_t)OUT_W * 2 * FIELD_ROWS, 0);
+            std::memset(field_age[f], 255, sizeof(field_age[f]));
             field_moved[f].assign((size_t)OUT_W * FIELD_ROWS, 255);   // nothing is known to be still yet
         }
         // NTSC has exactly 525 lines per two interlaced fields.  Accumulating
@@ -2502,6 +2522,50 @@ struct NtscDecoder {
         const bool timing_stable = !dpll ||
                                    (reliable_hsync && h_quality >= 0.70f &&
                                     dpll->last_line_phase_good);
+
+        // Hold: see hold_fields. What the line's sync tip looks like tells
+        // noise from picture: its mean against the breezeway after it, and how
+        // much it varies.
+        if (hold_fields > 0 && parity_known && !line_double && out_line < OUT_H) {
+            const int r = out_line / 2, par = field_lower;
+            if (r < FIELD_ROWS && field_age[par][r] < hold_fields) {
+                bool bad = !timing_stable;
+                if (!bad) {
+                    // A spike or two on the tip is not noise all over (the
+                    // variance says it is): count the samples away from where
+                    // the tip has been.
+                    const int sn = std::min(t.sync_samp, lineN);
+                    float m1 = 0.0f;
+                    int far = 0;
+                    for (int i = 0; i < sn; i++) {
+                        m1 += ln[i];
+                        if (std::fabs(ln[i] - sync_level) > HOLD_FAR) far++;
+                    }
+                    m1 /= (float)std::max(1, sn);
+                    const int b0 = t.sync_samp + 2, b1 = std::min(lineN, t.burst_start - 2);
+                    float bm = 0.0f;
+                    for (int i = b0; i < b1; i++) bm += ln[i];
+                    bm /= (float)std::max(1, b1 - b0);
+                    const float depth = bm - m1;
+                    bad = far * 10 > sn * 3 || !(depth >= 0.12f && depth <= 1.20f);
+                }
+                if (bad) {
+                    const size_t rb = (size_t)OUT_W * 2;
+                    const uint8_t age = field_age[par][r];
+                    std::memcpy(row_hold, field_rows[par].data() + (size_t)r * rb, rb);
+                    if (lines) lines->line(r, line_flags(false, true), cur_arrival_ns, row_hold);
+                    place_row(row_hold);
+                    field_age[par][r] = (uint8_t)(age + 1);
+                    out_line += 2;
+                    const int actual_len = (orig_len > 0) ? orig_len : lineN;
+                    fsc_phase = wrap_pm_pi(fsc_phase + (float)actual_len *
+                                           (2.0f * (float)M_PI * fsc_norm + fsc_dp));
+                    clear_comb();
+                    if (diag) diag->held_lines++;
+                    return;
+                }
+            }
+        }
 
         // Once a signal has genuinely acquired, a phase-recovery line is more
         // objectionable as a sideways band than as a repeated scanline. Reuse
@@ -3176,6 +3240,8 @@ int main(int argc, char** argv) {
         ntsc.tune_request_mhz = &tune_request_mhz;
         ntsc.swap_fields = has_arg(argc, argv, "--swap_fields");
         ntsc.flywheel = !has_arg(argc, argv, "--no_flywheel");
+        // 33.37 ms from one field to the next of the same parity.
+        ntsc.hold_fields = (int)std::clamp(std::lround(get_dbl(argc, argv, "--hold_ms", 100.0) / 33.37), 0L, 200L);
         ntsc.line_double = has_arg(argc, argv, "--line_double");
         ntsc.edge_colour = !has_arg(argc, argv, "--no_edge_colour");
         ntsc.white_fixed_ire = (float)std::clamp(get_dbl(argc, argv, "--white", 0.0), 0.0, 250.0);
