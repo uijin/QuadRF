@@ -140,6 +140,12 @@ static void usage() {
         << "                           that the receiver's offset, image and harmonics fall outside\n"
         << "                           it. The receiver's filters must be open to 26.7 MHz (bw=26.7).\n"
         << "                           With --iq_file: how the recording was made.\n"
+        << "  --no_click_repair        Leave the discriminator's clicks in (the sparkles of a weak signal)\n"
+        << "  --click_area <rad>       ... a click being five samples that add up to this much more than\n"
+        << "                           those either side (default 4.2; a whole turn of phase is 6.3)\n"
+        << "  --channel <auto|wide|middle|narrow>  With --low_if: the width of the channel filter.\n"
+        << "                           auto (default) narrows it as the measured carrier to noise\n"
+        << "                           falls (under 14 dB, then under 10.5 dB): less noise, weaker colour\n"
         << "  --iq_file <path>         Decode a quadrf-ntsc-iqrec recording (int16 I,Q at --rate)\n"
         << "                           instead of the radio. Every sample and picture is kept,\n"
         << "                           as fast as the machine allows.\n"
@@ -421,6 +427,10 @@ struct Diag {
     std::atomic<uint64_t> line_tx{0}, line_tx_fail{0};   // --line_udp datagrams sent / refused
     std::atomic<int> rx_gain{-1};                        // --auto_gain: the gain in force, dB (-1: not ours)
     std::atomic<int> rx_level_cdb{0};                    // ... and the level last measured, 0.01 dBFS
+    std::atomic<uint64_t> clicks{0};                     // discriminator spikes repaired
+    std::atomic<int> cn_cdb{0};                          // carrier to noise in the widest channel, 0.01 dB
+    std::atomic<int> chan_set{-1};                       // --low_if: the channel width in use (0 widest; -1: none)
+    std::atomic<uint64_t> chan_time[3] = {{0}, {0}, {0}};   // tenths of a second spent in each width
 
     // Signal Quality Metrics
     float subcarrier_err_hz = 0.0f, noise_floor = 0.0f;
@@ -512,6 +522,10 @@ struct Diag {
             << ")  last line " << age_last_ms << " ms (max " << age_last_max_ms << ")  pictures=" << age_n << "\n"
             << "       gain=" << rx_gain.load(std::memory_order_relaxed) << " dB  level="
             << (double)rx_level_cdb.load(std::memory_order_relaxed) * 0.01 << " dBFS (--auto_gain)\n"
+            << "       C/N=" << (double)cn_cdb.load(std::memory_order_relaxed) * 0.01 << " dB  channel="
+            << (chan_set.load() < 0 ? "-" : chan_set.load() == 0 ? "wide" : chan_set.load() == 1 ? "middle" : "narrow")
+            << "  (tenths of a second wide/middle/narrow: " << chan_time[0].load() << "/" << chan_time[1].load()
+            << "/" << chan_time[2].load() << ")  clicks repaired=" << clicks.load() << "\n"
             << "       line_udp: sent+=" << line_tx.exchange(0, std::memory_order_relaxed)
             << "  refused+=" << line_tx_fail.exchange(0, std::memory_order_relaxed) << "\n"
             << "       retune+=" << retunes << "  retune_err+=" << retune_errors
@@ -752,8 +766,16 @@ struct LowIf {
     static constexpr int TAPS = 31;
     static constexpr int CHUNK = 2048;  // samples worked on at a time, so that they stay in the first cache
     int side = 0;                       // +1: the signal sits above the tuned frequency, -1: below, 0: off
-    float h[TAPS];
-    float h4[TAPS][4];                  // each tap four times, for the NEON loop
+    // Three widths of the channel, 0 the widest. A narrower one lets less
+    // noise through, which below about 12 dB of carrier to noise decides
+    // whether there is a picture at all; it also cuts the outer sidebands of
+    // the colour subcarrier (colour 13 % weaker with the narrowest, lettering
+    // as sharp), so the widest is used whenever the signal allows.
+    static constexpr int SETS = 3;
+    float hs[SETS][TAPS];
+    float h4s[SETS][TAPS][4];           // each tap four times, for the NEON loop
+    double noise_bw[SETS] = {1.0, 1.0, 1.0};   // pass + stop: what noise each lets through, Hz
+    int cur = 0;                        // the width in use
     std::vector<float> w;               // I,Q pairs: TAPS-1 kept from the block before, then this block
     unsigned turn = 0;                  // where the turn of four samples stands
     float dc_i = 0.0f, dc_q = 0.0f;
@@ -770,8 +792,19 @@ struct LowIf {
     }
 
     // A Kaiser-windowed low-pass: flat to pass_hz, down by stop_hz.
-    void setup(int side_, double rate, double pass_hz, double stop_hz) {
+    void setup(int side_, double rate, const double* pass, const double* stop) {
         side = side_;
+        for (int k = 0; k < SETS; k++) design(k, rate, pass[k], stop[k]);
+        std::cerr << "  low_if    = receiver tuned " << rate * 0.25e-6 << " MHz " << (side > 0 ? "below" : "above")
+                  << " the channel, " << TAPS << " taps; kept to / gone by:";
+        for (int k = 0; k < SETS; k++) std::cerr << "  " << pass[k] * 1e-6 << " / " << stop[k] * 1e-6 << " MHz";
+        std::cerr << "\n";
+    }
+
+    void design(int set, double rate, double pass_hz, double stop_hz) {
+        float* h = hs[set];
+        float (*h4)[4] = h4s[set];
+        noise_bw[set] = pass_hz + stop_hz;
         const double fc = 0.5 * (pass_hz + stop_hz) / rate;                // half amplitude, cycles a sample
         const double dw = 2.0 * M_PI * (stop_hz - pass_hz) / rate;
         const double att = 7.95 + 2.285 * dw * (TAPS - 1);                 // what this length reaches, dB
@@ -790,15 +823,14 @@ struct LowIf {
             h[k] = (float)(t[k] / sum);
             h4[k][0] = h4[k][1] = h4[k][2] = h4[k][3] = h[k];
         }
-        std::cerr << "  low_if    = receiver tuned " << rate * 0.25e-6 << " MHz " << (side > 0 ? "below" : "above")
-                  << " the channel; kept to " << pass_hz * 1e-6 << " MHz, gone by " << stop_hz * 1e-6
-                  << " MHz (about " << att << " dB, " << TAPS << " taps)\n";
     }
 
     // In place: n samples as received become n samples on the channel,
     // (TAPS-1)/2 samples late.
     void run(std::complex<float>* x, int n) {
         if (n <= 0) return;
+        const float* h = hs[cur];
+        const float (*h4)[4] = h4s[cur];
         const size_t keep = (size_t)(TAPS - 1) * 2;
         if (w.empty()) w.assign(keep + (size_t)CHUNK * 2 + 8, 0.0f);
         float* all = reinterpret_cast<float*>(x);
@@ -876,6 +908,75 @@ struct LowIf {
             }
             std::memmove(w.data(), w.data() + (size_t)m * 2, keep * sizeof(float));
         }
+    }
+};
+
+// Click repair, on the discriminator's output before anything filters it.
+//
+// When noise momentarily outweighs the carrier, the phase can slip a whole
+// turn: the discriminator puts out a spike a few samples long whose area is
+// 2 pi, and on the picture that is a short black or white dash, the sparkle of
+// a weak FM signal. Ordinary noise makes spikes just as tall, but those come
+// in pairs, up then down, with no area, and the filters after this average
+// them away; taking one half of such a pair out would leave the other as a
+// dash of its own (tried: the picture got worse). So a click is told by its
+// area: the sum of WIN samples against the average of the WIN before and the
+// WIN after. A step in brightness gives at most 2.6 there, a click 6.3. The
+// samples of a click are replaced by a straight line between its neighbours.
+struct ClickRepair {
+    float area = 4.2f;                  // rad: more than this over WIN samples, against both sides, is a click
+    static constexpr int WIN = 5;
+    static constexpr int GUARD = 1;     // samples either side replaced with it
+    static constexpr float TALL = 1.0f; // rad: a click has at least one sample this tall; only those are looked at
+    uint64_t repaired = 0;
+
+    static inline float sum(const float* d, int a) {
+        float s = 0.0f;
+        for (int k = 0; k < WIN; k++) s += d[a + k];
+        return s;
+    }
+
+    // Returns the number of clicks repaired. Clicks within three windows of
+    // either end of the block are left (a block is 65536 samples).
+    int run(float* d, int n) {
+        int fixed = 0;
+        const int lo = 3 * WIN, hi = n - 3 * WIN;
+        int i = lo;
+        while (i < hi) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            // Sixteen at a time while nothing is tall: nearly always.
+            const float32x4_t vt = vdupq_n_f32(TALL);
+            while (i + 16 <= hi) {
+                const uint32x4_t m = vorrq_u32(
+                    vorrq_u32(vcagtq_f32(vld1q_f32(d + i), vt), vcagtq_f32(vld1q_f32(d + i + 4), vt)),
+                    vorrq_u32(vcagtq_f32(vld1q_f32(d + i + 8), vt), vcagtq_f32(vld1q_f32(d + i + 12), vt)));
+                if (vmaxvq_u32(m)) break;
+                i += 16;
+            }
+            if (i >= hi) break;
+#endif
+            if (std::fabs(d[i]) <= TALL) { i++; continue; }
+            // The window holding this sample that stands out most from its sides.
+            int best = -1;
+            float best_e = 0.0f;
+            for (int a = i - WIN + 1; a <= i; a++) {
+                const float e = sum(d, a) - 0.5f * (sum(d, a - WIN) + sum(d, a + WIN));
+                if (std::fabs(e) > std::fabs(best_e)) { best_e = e; best = a; }
+            }
+            if (best >= 0 && std::fabs(best_e) > area) {
+                const int a = best - GUARD, b = best + WIN - 1 + GUARD;
+                const float left = 0.5f * (d[a - 1] + d[a - 2]);
+                const float right = 0.5f * (d[b + 1] + d[b + 2]);
+                const float step = (right - left) / (float)(b - a + 2);
+                for (int j = a; j <= b; j++) d[j] = left + step * (float)(j - a + 1);
+                fixed++;
+                i = b + 1;
+            } else {
+                i++;
+            }
+        }
+        repaired += (uint64_t)fixed;
+        return fixed;
     }
 };
 
@@ -2897,8 +2998,25 @@ int main(int argc, char** argv) {
     const int low_if_side = (low_if_arg == "lo") ? 1 : (low_if_arg == "hi") ? -1 : 0;
     // What the receiver is tuned to, for a channel at f: f + low_if_shift_hz.
     const double low_if_shift_hz = -(double)low_if_side * rate * 0.25;
-    const double low_if_pass_hz = get_dbl(argc, argv, "--low_if_pass", 4.5) * 1.0e6;
-    const double low_if_stop_hz = get_dbl(argc, argv, "--low_if_stop", 7.4) * 1.0e6;
+    // The channel's three widths: kept to / gone by, MHz. --low_if_pass and
+    // --low_if_stop give one width for all three; --channel picks one for good.
+    double low_if_pass_hz[LowIf::SETS] = {4.5e6, 3.8e6, 3.2e6};
+    double low_if_stop_hz[LowIf::SETS] = {7.4e6, 6.4e6, 5.6e6};
+    const std::string channel_arg = get_str(argc, argv, "--channel", "auto");
+    int channel_fixed = (channel_arg == "wide") ? 0 : (channel_arg == "middle") ? 1 : (channel_arg == "narrow") ? 2 : -1;
+    if (channel_fixed < 0 && channel_arg != "auto") { std::cerr << "--channel takes auto, wide, middle or narrow\n"; return 1; }
+    if (has_arg(argc, argv, "--low_if_pass") || has_arg(argc, argv, "--low_if_stop")) {
+        const double pass = get_dbl(argc, argv, "--low_if_pass", 4.5) * 1.0e6;
+        const double stop = get_dbl(argc, argv, "--low_if_stop", 7.4) * 1.0e6;
+        for (int k = 0; k < LowIf::SETS; k++) { low_if_pass_hz[k] = pass; low_if_stop_hz[k] = stop; }
+        channel_fixed = 0;
+    }
+    // Carrier to noise, dB as measured here, under which the middle and the
+    // narrow width are taken. The measure reads about 2 dB under the true
+    // figure in 12 MHz and no higher than about 19 dB on a strong signal,
+    // whose own size varies a little once it is filtered.
+    const double chan_mid_db = get_dbl(argc, argv, "--channel_middle_db", 14.0);
+    const double chan_narrow_db = get_dbl(argc, argv, "--channel_narrow_db", 10.5);
 
     bool no_color = has_arg(argc, argv, "--no_color");
     bool no_dpll = has_arg(argc, argv, "--no_dpll");
@@ -3024,7 +3142,18 @@ int main(int argc, char** argv) {
         }
         std::cerr << "  rate(iq)  = " << rate << "\n";
         LowIf low_if;
-        if (low_if_side != 0) low_if.setup(low_if_side, rate, low_if_pass_hz, low_if_stop_hz);
+        if (low_if_side != 0) {
+            low_if.setup(low_if_side, rate, low_if_pass_hz, low_if_stop_hz);
+            if (channel_fixed >= 0) low_if.cur = channel_fixed;
+        }
+        ClickRepair clicks;
+        clicks.area = (float)get_dbl(argc, argv, "--click_area", 4.2);
+        const bool click_repair = !has_arg(argc, argv, "--no_click_repair") && disc == DiscMode::Atan2;
+        // Carrier to noise from the samples' size alone: the signal has one
+        // size, noise makes it vary (second and fourth moments).
+        double cn_m2 = 0.0, cn_m4 = 0.0, cn_smooth = 30.0;
+        uint64_t cn_n = 0, cn_samples = 0;
+        bool cn_first = true;
         std::cerr << "  rate(vid) = " << fs_vid << "\n";
         std::cerr << "  no_color  = " << (no_color ? "true" : "false") << "\n";
         std::cerr << "  dpll      = " << (!no_dpll ? "true" : "false") << " (Kp=" << dpll_kp << ", Ki=" << dpll_ki << ")\n";
@@ -3517,6 +3646,9 @@ int main(int argc, char** argv) {
                 float I = rxbuf[(size_t)i].real();
                 float Q = rxbuf[(size_t)i].imag();
                 float mag_sq = I * I + Q * Q;
+                cn_m2 += mag_sq;
+                cn_m4 += (double)mag_sq * mag_sq;
+                cn_n++;
                 if (mag_sq < DROP_THR_SQ) {
                     local_current_drop += 8;
                     if (local_current_drop > local_max_drop) local_max_drop = local_current_drop;
@@ -3543,6 +3675,42 @@ int main(int argc, char** argv) {
                 diag.fm_count += (uint64_t)n;
                 diag.current_dropout_len = local_current_drop;
                 if (local_max_drop > diag.max_dropout_len) diag.max_dropout_len = local_max_drop;
+            }
+
+            if (click_repair) diag.clicks.fetch_add((uint64_t)clicks.run(dembuf.data(), n), std::memory_order_relaxed);
+
+            // Every tenth of a second of samples: the carrier to noise, and
+            // from it the width of the channel. Counted in samples so that a
+            // recording decodes the same at any speed.
+            cn_samples += (uint64_t)n;
+            if (cn_n > 0 && (double)cn_samples >= rate * 0.1) {
+                const double m2 = cn_m2 / (double)cn_n, m4 = cn_m4 / (double)cn_n;
+                const double a4 = 2.0 * m2 * m2 - m4;                       // (carrier power) squared
+                double cn_db = -10.0;
+                if (a4 > 0.0) {
+                    const double car = std::sqrt(a4);
+                    cn_db = std::clamp(10.0 * std::log10(car / std::max(m2 - car, 1e-12 * m2)), -10.0, 40.0);
+                }
+                // As the widest setting would see it.
+                if (low_if.side != 0) cn_db -= 10.0 * std::log10(low_if.noise_bw[0] / low_if.noise_bw[low_if.cur]);
+                cn_smooth = cn_first ? cn_db : 0.7 * cn_smooth + 0.3 * cn_db;
+                cn_first = false;
+                if (low_if.side != 0 && channel_fixed < 0) {
+                    const double H = 1.0;                                   // dB either side of a threshold before moving
+                    int want = low_if.cur;
+                    if (low_if.cur == 0) { if (cn_smooth < chan_mid_db - H) want = 1; }
+                    else if (low_if.cur == 1) {
+                        if (cn_smooth < chan_narrow_db - H) want = 2;
+                        else if (cn_smooth > chan_mid_db + H) want = 0;
+                    } else if (cn_smooth > chan_narrow_db + H) want = 1;
+                    low_if.cur = want;
+                }
+                diag.cn_cdb.store((int)std::lround(cn_smooth * 100.0), std::memory_order_relaxed);
+                diag.chan_set.store(low_if.side != 0 ? low_if.cur : -1, std::memory_order_relaxed);
+                diag.chan_time[std::clamp(low_if.cur, 0, 2)].fetch_add(1, std::memory_order_relaxed);
+                cn_m2 = cn_m4 = 0.0;
+                cn_n = 0;
+                cn_samples = 0;
             }
 
 #ifndef NTSC_NO_SOAPY
