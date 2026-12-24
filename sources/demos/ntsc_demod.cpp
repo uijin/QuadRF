@@ -144,8 +144,9 @@ static void usage() {
         << "  --click_area <rad>       ... a click being five samples that add up to this much more than\n"
         << "                           those either side (default 4.2; a whole turn of phase is 6.3)\n"
         << "  --channel <auto|wide|middle|narrow>  With --low_if: the width of the channel filter.\n"
-        << "                           auto (default) narrows it as the measured carrier to noise\n"
-        << "                           falls (under 14 dB, then under 10.5 dB): less noise, weaker colour\n"
+        << "                           auto (default) narrows it when clicks come (over 600 a second,\n"
+        << "                           then over 2000) and widens it after a second without: less\n"
+        << "                           noise at the price of weaker colour\n"
         << "  --iq_file <path>         Decode a quadrf-ntsc-iqrec recording (int16 I,Q at --rate)\n"
         << "                           instead of the radio. Every sample and picture is kept,\n"
         << "                           as fast as the machine allows.\n"
@@ -428,7 +429,7 @@ struct Diag {
     std::atomic<int> rx_gain{-1};                        // --auto_gain: the gain in force, dB (-1: not ours)
     std::atomic<int> rx_level_cdb{0};                    // ... and the level last measured, 0.01 dBFS
     std::atomic<uint64_t> clicks{0};                     // discriminator spikes repaired
-    std::atomic<int> cn_cdb{0};                          // carrier to noise in the widest channel, 0.01 dB
+    std::atomic<int> click_rate{0};                      // ... a second, over the last tenth of a second
     std::atomic<int> chan_set{-1};                       // --low_if: the channel width in use (0 widest; -1: none)
     std::atomic<uint64_t> chan_time[3] = {{0}, {0}, {0}};   // tenths of a second spent in each width
 
@@ -522,7 +523,7 @@ struct Diag {
             << ")  last line " << age_last_ms << " ms (max " << age_last_max_ms << ")  pictures=" << age_n << "\n"
             << "       gain=" << rx_gain.load(std::memory_order_relaxed) << " dB  level="
             << (double)rx_level_cdb.load(std::memory_order_relaxed) * 0.01 << " dBFS (--auto_gain)\n"
-            << "       C/N=" << (double)cn_cdb.load(std::memory_order_relaxed) * 0.01 << " dB  channel="
+            << "       clicks/s=" << click_rate.load(std::memory_order_relaxed) << "  channel="
             << (chan_set.load() < 0 ? "-" : chan_set.load() == 0 ? "wide" : chan_set.load() == 1 ? "middle" : "narrow")
             << "  (tenths of a second wide/middle/narrow: " << chan_time[0].load() << "/" << chan_time[1].load()
             << "/" << chan_time[2].load() << ")  clicks repaired=" << clicks.load() << "\n"
@@ -3011,12 +3012,15 @@ int main(int argc, char** argv) {
         for (int k = 0; k < LowIf::SETS; k++) { low_if_pass_hz[k] = pass; low_if_stop_hz[k] = stop; }
         channel_fixed = 0;
     }
-    // Carrier to noise, dB as measured here, under which the middle and the
-    // narrow width are taken. The measure reads about 2 dB under the true
-    // figure in 12 MHz and no higher than about 19 dB on a strong signal,
-    // whose own size varies a little once it is filtered.
-    const double chan_mid_db = get_dbl(argc, argv, "--channel_middle_db", 14.0);
-    const double chan_narrow_db = get_dbl(argc, argv, "--channel_narrow_db", 10.5);
+    // Clicks in a tenth of a second at which the next narrower width is taken
+    // (from the widest, from the middle one), and under which, for a second,
+    // the next wider one is taken again (from the narrowest, from the middle
+    // one). A recording with noise 14 dB under the carrier in 12 MHz has 69
+    // clicks a tenth with the widest and 40 with the middle width; at 11 dB
+    // 352 and 219, and 247 with the narrowest; a strong signal has none.
+    const double chan_narrower[2] = {get_dbl(argc, argv, "--channel_clicks_middle", 60.0),
+                                     get_dbl(argc, argv, "--channel_clicks_narrow", 200.0)};
+    const double chan_wider[2] = {80.0, 15.0};       // from the narrowest; from the middle one
 
     bool no_color = has_arg(argc, argv, "--no_color");
     bool no_dpll = has_arg(argc, argv, "--no_dpll");
@@ -3149,11 +3153,14 @@ int main(int argc, char** argv) {
         ClickRepair clicks;
         clicks.area = (float)get_dbl(argc, argv, "--click_area", 4.2);
         const bool click_repair = !has_arg(argc, argv, "--no_click_repair") && disc == DiscMode::Atan2;
-        // Carrier to noise from the samples' size alone: the signal has one
-        // size, noise makes it vary (second and fourth moments).
-        double cn_m2 = 0.0, cn_m4 = 0.0, cn_smooth = 30.0;
-        uint64_t cn_n = 0, cn_samples = 0;
-        bool cn_first = true;
+        // The width of the channel goes by the clicks: they are what a
+        // narrower channel is there to prevent, and they tell a weak signal
+        // from a strong one that merely varies in size (a first version
+        // judged by how much the samples' size varied, and on a signal moving
+        // about indoors it sat on the narrowest width four fifths of the
+        // time whatever the strength).
+        uint64_t ch_samples = 0, ch_clicks = 0;
+        int ch_quiet = 0;                   // tenths of a second in a row with few enough clicks to widen
         std::cerr << "  rate(vid) = " << fs_vid << "\n";
         std::cerr << "  no_color  = " << (no_color ? "true" : "false") << "\n";
         std::cerr << "  dpll      = " << (!no_dpll ? "true" : "false") << " (Kp=" << dpll_kp << ", Ki=" << dpll_ki << ")\n";
@@ -3646,9 +3653,6 @@ int main(int argc, char** argv) {
                 float I = rxbuf[(size_t)i].real();
                 float Q = rxbuf[(size_t)i].imag();
                 float mag_sq = I * I + Q * Q;
-                cn_m2 += mag_sq;
-                cn_m4 += (double)mag_sq * mag_sq;
-                cn_n++;
                 if (mag_sq < DROP_THR_SQ) {
                     local_current_drop += 8;
                     if (local_current_drop > local_max_drop) local_max_drop = local_current_drop;
@@ -3677,40 +3681,36 @@ int main(int argc, char** argv) {
                 if (local_max_drop > diag.max_dropout_len) diag.max_dropout_len = local_max_drop;
             }
 
-            if (click_repair) diag.clicks.fetch_add((uint64_t)clicks.run(dembuf.data(), n), std::memory_order_relaxed);
+            if (click_repair) {
+                const int found = clicks.run(dembuf.data(), n);
+                ch_clicks += (uint64_t)found;
+                diag.clicks.fetch_add((uint64_t)found, std::memory_order_relaxed);
+            }
 
-            // Every tenth of a second of samples: the carrier to noise, and
-            // from it the width of the channel. Counted in samples so that a
-            // recording decodes the same at any speed.
-            cn_samples += (uint64_t)n;
-            if (cn_n > 0 && (double)cn_samples >= rate * 0.1) {
-                const double m2 = cn_m2 / (double)cn_n, m4 = cn_m4 / (double)cn_n;
-                const double a4 = 2.0 * m2 * m2 - m4;                       // (carrier power) squared
-                double cn_db = -10.0;
-                if (a4 > 0.0) {
-                    const double car = std::sqrt(a4);
-                    cn_db = std::clamp(10.0 * std::log10(car / std::max(m2 - car, 1e-12 * m2)), -10.0, 40.0);
+            // Every tenth of a second of samples (counted in samples, so that
+            // a recording decodes the same at any speed): the width of the
+            // channel. Narrower at once when the clicks call for it, wider
+            // only after a second of quiet, so that it does not go to and fro
+            // with every fade.
+            ch_samples += (uint64_t)n;
+            if ((double)ch_samples >= rate * 0.1) {
+                const double per_tenth = (double)ch_clicks * (rate * 0.1) / (double)ch_samples;
+                if (low_if.side != 0 && channel_fixed < 0 && click_repair) {
+                    const int cur = low_if.cur;
+                    if (cur < LowIf::SETS - 1 && per_tenth > chan_narrower[cur]) {
+                        low_if.cur = cur + 1;
+                        ch_quiet = 0;
+                    } else if (cur > 0 && per_tenth < chan_wider[LowIf::SETS - 1 - cur]) {
+                        if (++ch_quiet >= 10) { low_if.cur = cur - 1; ch_quiet = 0; }
+                    } else {
+                        ch_quiet = 0;
+                    }
                 }
-                // As the widest setting would see it.
-                if (low_if.side != 0) cn_db -= 10.0 * std::log10(low_if.noise_bw[0] / low_if.noise_bw[low_if.cur]);
-                cn_smooth = cn_first ? cn_db : 0.7 * cn_smooth + 0.3 * cn_db;
-                cn_first = false;
-                if (low_if.side != 0 && channel_fixed < 0) {
-                    const double H = 1.0;                                   // dB either side of a threshold before moving
-                    int want = low_if.cur;
-                    if (low_if.cur == 0) { if (cn_smooth < chan_mid_db - H) want = 1; }
-                    else if (low_if.cur == 1) {
-                        if (cn_smooth < chan_narrow_db - H) want = 2;
-                        else if (cn_smooth > chan_mid_db + H) want = 0;
-                    } else if (cn_smooth > chan_narrow_db + H) want = 1;
-                    low_if.cur = want;
-                }
-                diag.cn_cdb.store((int)std::lround(cn_smooth * 100.0), std::memory_order_relaxed);
+                diag.click_rate.store((int)std::lround(per_tenth * 10.0), std::memory_order_relaxed);
                 diag.chan_set.store(low_if.side != 0 ? low_if.cur : -1, std::memory_order_relaxed);
                 diag.chan_time[std::clamp(low_if.cur, 0, 2)].fetch_add(1, std::memory_order_relaxed);
-                cn_m2 = cn_m4 = 0.0;
-                cn_n = 0;
-                cn_samples = 0;
+                ch_samples = 0;
+                ch_clicks = 0;
             }
 
 #ifndef NTSC_NO_SOAPY
