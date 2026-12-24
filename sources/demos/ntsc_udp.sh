@@ -14,6 +14,7 @@
 #                          encoder load; the viewer must honour the aspect.
 #   QUADRF_NTSC_UDP_GOP    frames between key frames      default 60 (1 s)
 #   QUADRF_NTSC_AGC_DBFS   receiver drive level, dBFS     default -20 (see below)
+#   QUADRF_NTSC_LOW_IF     hi, lo or off                  default hi (see below)
 #
 # The Raspberry Pi 5 has no hardware video encoder, so this is software
 # encoding, next to a decoder that itself takes about one core. Measured on a
@@ -144,14 +145,27 @@ rm -f /dev/shm/quadrf-ntsc-tune* /tmp/quadrf-ntsc-tune* 2>/dev/null || true
 # transmitter carried past) left the level 8 to 10 dB under its target for as
 # long as the stream ran.
 AGC_DBFS="${QUADRF_NTSC_AGC_DBFS:--20.0}"
-quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw=12.0,gain=24
+
+# Where the receiver is tuned. On the channel (off), this receiver's own offset,
+# image and harmonics land inside the FM signal and show as a herringbone over
+# flat parts of the picture, whatever the drive level. Tuned 7.16 MHz above
+# (hi) or below (lo) the channel they fall outside it, and the decoder brings
+# the signal back (--low_if); the receiver's filters are opened to 26.7 MHz for
+# that. Measured on one scene: hi keeps the picture as sharp as off and its
+# sync cleaner; lo has less noise in bright areas and is softer.
+LOW_IF="${QUADRF_NTSC_LOW_IF:-hi}"
+case "$LOW_IF" in
+  hi|lo) RX_BW=26.7; LOW_IF_ARGS=(--low_if "$LOW_IF") ;;
+  *)     RX_BW=12.0; LOW_IF_ARGS=() ;;
+esac
+quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw="$RX_BW",gain=24
 
 # The decoder and the encoder are both children of this script, joined by a
 # FIFO, so whichever ends first (or a signal to this script) stops the other:
 # SIGPIPE alone does not reach a decoder blocked in SoapySDR::readStream.
 "$DEMOD_BIN" --bypass_iir true --disc atan2 --no_deemph --read_samps 65536 \
   --args "numBuffers=2,bufferLength=65536" \
-  --flush_frames 1 --diag_hz 2 --sat 1.0 --auto_gain "$AGC_DBFS" "$@" > "$FIFO" &
+  --flush_frames 1 --diag_hz 2 --sat 1.0 --auto_gain "$AGC_DBFS" "${LOW_IF_ARGS[@]}" "$@" > "$FIFO" &
 demod_pid=$!
 
 # Raw-video timestamps are synthetic, and during RF acquisition frames arrive

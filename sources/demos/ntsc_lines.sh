@@ -13,6 +13,7 @@
 #
 #   QUADRF_NTSC_LINES_DEST   host[:port] of the viewer   default 127.0.0.1:5600
 #   QUADRF_NTSC_AGC_DBFS     receiver drive level         default -20 (see below)
+#   QUADRF_NTSC_LOW_IF       hi, lo or off                default hi (see below)
 #
 # The channel can be changed while running, as with the mpv launcher:
 #   echo freq=5860 > /dev/shm/quadrf-ntsc-tune
@@ -63,13 +64,26 @@ rm -f /dev/shm/quadrf-ntsc-tune* /tmp/quadrf-ntsc-tune* 2>/dev/null || true
 # transmitter carried past) left the level 8 to 10 dB under its target for as
 # long as the stream ran.
 AGC_DBFS="${QUADRF_NTSC_AGC_DBFS:--20.0}"
-quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw=12.0,gain=24
+
+# Where the receiver is tuned. On the channel (off), this receiver's own offset,
+# image and harmonics land inside the FM signal and show as a herringbone over
+# flat parts of the picture, whatever the drive level. Tuned 7.16 MHz above
+# (hi) or below (lo) the channel they fall outside it, and the decoder brings
+# the signal back (--low_if); the receiver's filters are opened to 26.7 MHz for
+# that. Measured on one scene: hi keeps the picture as sharp as off and its
+# sync cleaner; lo has less noise in bright areas and is softer.
+LOW_IF="${QUADRF_NTSC_LOW_IF:-hi}"
+case "$LOW_IF" in
+  hi|lo) RX_BW=26.7; LOW_IF_ARGS=(--low_if "$LOW_IF") ;;
+  *)     RX_BW=12.0; LOW_IF_ARGS=() ;;
+esac
+quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw="$RX_BW",gain=24
 
 # In the background, so that a signal to this script is acted on at once: the
 # decoder may be waiting in SoapySDR::readStream.
 "$DEMOD_BIN" --bypass_iir true --disc atan2 --no_deemph --read_samps 65536 \
   --args "numBuffers=2,bufferLength=65536" \
-  --diag_hz 2 --sat 1.0 --auto_gain "$AGC_DBFS" --no_stdout --line_udp "$DEST" "$@" &
+  --diag_hz 2 --sat 1.0 --auto_gain "$AGC_DBFS" "${LOW_IF_ARGS[@]}" --no_stdout --line_udp "$DEST" "$@" &
 demod_pid=$!
 
 wait "$demod_pid"

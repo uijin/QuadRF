@@ -131,6 +131,11 @@ static void usage() {
         << "  --duration <s>           Stop after this many seconds\n"
         << "  --line_udp <host[:port]> Send every picture line as it is decoded, uncompressed, one\n"
         << "                           UDP datagram a line (default port 5600; see LineSender)\n"
+        << "  --low_if <lo|hi>         Tune the receiver a quarter of the sample rate below (lo) or\n"
+        << "                           above (hi) the channel and bring the signal back here, so\n"
+        << "                           that the receiver's offset, image and harmonics fall outside\n"
+        << "                           it. The receiver's filters must be open to 26.7 MHz (bw=26.7).\n"
+        << "                           With --iq_file: how the recording was made.\n"
         << "  --iq_file <path>         Decode a quadrf-ntsc-iqrec recording (int16 I,Q at --rate)\n"
         << "                           instead of the radio. Every sample and picture is kept,\n"
         << "                           as fast as the machine allows.\n"
@@ -718,6 +723,153 @@ static inline void fm_disc_ratio_block_neon(std::complex<float>& prev, const std
     prev = {pI, pQ};
 }
 #endif
+
+// --low_if: the receiver tuned a quarter of the sample rate beside the channel.
+//
+// A direct-conversion receiver adds things at fixed places about its tuned
+// frequency: an offset at that frequency itself, a mirror image of every
+// signal on its other side, and a second harmonic at twice the signal's
+// distance. Tuned on the channel, all of them land inside an FM video signal,
+// and the discriminator turns each into a ripple whose pitch follows the
+// brightness: a herringbone over the flat parts of the picture. They were
+// measured 28 to 37 dB under the carrier (ntsc_tone_test.py), and no drive
+// level removes them all. Tuned 7.16 MHz beside the channel they fall outside
+// the signal, as in a receiver with an intermediate frequency.
+//
+// Here the signal is brought back onto the channel. What sits at the tuned
+// frequency is taken out as the mean of each block, the spectrum is turned by
+// a quarter of the sample rate (a multiplication by 1, -j, -1, j, so no
+// arithmetic), and a low-pass filter keeps the channel alone.
+struct LowIf {
+    static constexpr int TAPS = 31;
+    static constexpr int CHUNK = 2048;  // samples worked on at a time, so that they stay in the first cache
+    int side = 0;                       // +1: the signal sits above the tuned frequency, -1: below, 0: off
+    float h[TAPS];
+    float h4[TAPS][4];                  // each tap four times, for the NEON loop
+    std::vector<float> w;               // I,Q pairs: TAPS-1 kept from the block before, then this block
+    unsigned turn = 0;                  // where the turn of four samples stands
+    float dc_i = 0.0f, dc_q = 0.0f;
+    bool dc_known = false;
+
+    static double bessel_i0(double x) {
+        double sum = 1.0, term = 1.0;
+        for (int k = 1; k < 40; k++) {
+            term *= (x / (2.0 * k)) * (x / (2.0 * k));
+            sum += term;
+            if (term < 1e-12 * sum) break;
+        }
+        return sum;
+    }
+
+    // A Kaiser-windowed low-pass: flat to pass_hz, down by stop_hz.
+    void setup(int side_, double rate, double pass_hz, double stop_hz) {
+        side = side_;
+        const double fc = 0.5 * (pass_hz + stop_hz) / rate;                // half amplitude, cycles a sample
+        const double dw = 2.0 * M_PI * (stop_hz - pass_hz) / rate;
+        const double att = 7.95 + 2.285 * dw * (TAPS - 1);                 // what this length reaches, dB
+        const double beta = att > 50.0 ? 0.1102 * (att - 8.7)
+                          : att > 21.0 ? 0.5842 * std::pow(att - 21.0, 0.4) + 0.07886 * (att - 21.0) : 0.0;
+        const double mid = 0.5 * (TAPS - 1);
+        double sum = 0.0, t[TAPS];
+        for (int k = 0; k < TAPS; k++) {
+            const double x = k - mid;
+            const double sinc = (x == 0.0) ? 2.0 * fc : std::sin(2.0 * M_PI * fc * x) / (M_PI * x);
+            const double r = x / mid;
+            t[k] = sinc * bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) / bessel_i0(beta);
+            sum += t[k];
+        }
+        for (int k = 0; k < TAPS; k++) {
+            h[k] = (float)(t[k] / sum);
+            h4[k][0] = h4[k][1] = h4[k][2] = h4[k][3] = h[k];
+        }
+        std::cerr << "  low_if    = receiver tuned " << rate * 0.25e-6 << " MHz " << (side > 0 ? "below" : "above")
+                  << " the channel; kept to " << pass_hz * 1e-6 << " MHz, gone by " << stop_hz * 1e-6
+                  << " MHz (about " << att << " dB, " << TAPS << " taps)\n";
+    }
+
+    // In place: n samples as received become n samples on the channel,
+    // (TAPS-1)/2 samples late.
+    void run(std::complex<float>* x, int n) {
+        if (n <= 0) return;
+        const size_t keep = (size_t)(TAPS - 1) * 2;
+        if (w.empty()) w.assign(keep + (size_t)CHUNK * 2 + 8, 0.0f);
+        float* all = reinterpret_cast<float*>(x);
+
+        float si = 0.0f, sq = 0.0f;
+        for (int i = 0; i < n; i++) { si += all[2 * i]; sq += all[2 * i + 1]; }
+        si /= (float)n; sq /= (float)n;
+        if (!dc_known) { dc_i = si; dc_q = sq; dc_known = true; }
+        else { dc_i += 0.25f * (si - dc_i); dc_q += 0.25f * (sq - dc_q); }
+        const float s = (side > 0) ? 1.0f : -1.0f;
+        const float oi = dc_i, oq = dc_q;
+        float* d = w.data() + keep;
+        const float* p = w.data();
+
+        for (int done = 0; done < n; done += CHUNK) {
+            float* in = all + 2 * done;
+            const int m = std::min(CHUNK, n - done);
+
+            // Times (-j)^n when the signal sits above, (+j)^n when below.
+            auto one = [&](int i) {
+                const float I = in[2 * i] - oi, Q = in[2 * i + 1] - oq;
+                switch ((turn + (unsigned)i) & 3u) {
+                    case 0:  d[2 * i] = I;       d[2 * i + 1] = Q;       break;
+                    case 1:  d[2 * i] = s * Q;   d[2 * i + 1] = -s * I;  break;
+                    case 2:  d[2 * i] = -I;      d[2 * i + 1] = -Q;      break;
+                    default: d[2 * i] = -s * Q;  d[2 * i + 1] = s * I;   break;
+                }
+            };
+            int i = 0;
+            while (i < m && ((turn + (unsigned)i) & 3u)) { one(i); i++; }
+            for (; i + 4 <= m; i += 4) {
+                const float* a = in + 2 * i;
+                float* b = d + 2 * i;
+                b[0] = a[0] - oi;           b[1] = a[1] - oq;
+                b[2] = s * (a[3] - oq);     b[3] = -s * (a[2] - oi);
+                b[4] = -(a[4] - oi);        b[5] = -(a[5] - oq);
+                b[6] = -s * (a[7] - oq);    b[7] = s * (a[6] - oi);
+            }
+            while (i < m) { one(i); i++; }
+            turn = (turn + (unsigned)m) & 3u;
+
+            i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            // Four samples at a time, the taps spread over four sums each so
+            // that the additions do not wait on one another.
+            for (; i + 4 <= m; i += 4) {
+                const float* q = p + 2 * i;
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+                float32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+                int k = 0;
+                for (; k + 4 <= TAPS; k += 4) {
+                    const float32x4_t c0 = vld1q_f32(h4[k]), c1 = vld1q_f32(h4[k + 1]);
+                    const float32x4_t c2 = vld1q_f32(h4[k + 2]), c3 = vld1q_f32(h4[k + 3]);
+                    const float* r = q + 2 * k;
+                    const float32x4_t r4 = vld1q_f32(r + 4), r6 = vld1q_f32(r + 6);
+                    a0 = vfmaq_f32(a0, c0, vld1q_f32(r));       b0 = vfmaq_f32(b0, c0, r4);
+                    a1 = vfmaq_f32(a1, c1, vld1q_f32(r + 2));   b1 = vfmaq_f32(b1, c1, r6);
+                    a2 = vfmaq_f32(a2, c2, r4);                 b2 = vfmaq_f32(b2, c2, vld1q_f32(r + 8));
+                    a3 = vfmaq_f32(a3, c3, r6);                 b3 = vfmaq_f32(b3, c3, vld1q_f32(r + 10));
+                }
+                for (; k < TAPS; k++) {
+                    const float32x4_t c = vld1q_f32(h4[k]);
+                    a0 = vfmaq_f32(a0, c, vld1q_f32(q + 2 * k));
+                    b0 = vfmaq_f32(b0, c, vld1q_f32(q + 2 * k + 4));
+                }
+                vst1q_f32(in + 2 * i, vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+                vst1q_f32(in + 2 * i + 4, vaddq_f32(vaddq_f32(b0, b1), vaddq_f32(b2, b3)));
+            }
+#endif
+            for (; i < m; i++) {
+                const float* q = p + 2 * i;
+                float ai = 0.0f, aq = 0.0f;
+                for (int k = 0; k < TAPS; k++) { ai += h[k] * q[2 * k]; aq += h[k] * q[2 * k + 1]; }
+                in[2 * i] = ai; in[2 * i + 1] = aq;
+            }
+            std::memmove(w.data(), w.data() + (size_t)m * 2, keep * sizeof(float));
+        }
+    }
+};
 
 static inline void fm_disc_block(std::complex<float>& prev, const std::complex<float>* in, int n, float* out, DiscMode mode) {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -2556,6 +2708,16 @@ int main(int argc, char** argv) {
     double rate = get_dbl(argc, argv, "--rate", FS_IQ_DEFAULT);
     double gain = get_dbl(argc, argv, "--gain", -1.0);
     double bw   = get_dbl(argc, argv, "--bw", -1.0);
+    const std::string low_if_arg = get_str(argc, argv, "--low_if", "");
+    if (!low_if_arg.empty() && low_if_arg != "lo" && low_if_arg != "hi" && low_if_arg != "off") {
+        std::cerr << "--low_if takes lo, hi or off\n";
+        return 1;
+    }
+    const int low_if_side = (low_if_arg == "lo") ? 1 : (low_if_arg == "hi") ? -1 : 0;
+    // What the receiver is tuned to, for a channel at f: f + low_if_shift_hz.
+    const double low_if_shift_hz = -(double)low_if_side * rate * 0.25;
+    const double low_if_pass_hz = get_dbl(argc, argv, "--low_if_pass", 4.5) * 1.0e6;
+    const double low_if_stop_hz = get_dbl(argc, argv, "--low_if_stop", 7.4) * 1.0e6;
 
     bool no_color = has_arg(argc, argv, "--no_color");
     bool no_dpll = has_arg(argc, argv, "--no_dpll");
@@ -2639,7 +2801,7 @@ int main(int argc, char** argv) {
             dev = SoapySDR::Device::make(args);
             if (!dev) { std::cerr << "SoapySDR::Device::make failed.\n"; return 1; }
 
-            if (freq > 0.0) dev->setFrequency(SOAPY_SDR_RX, chan, freq);
+            if (freq > 0.0) dev->setFrequency(SOAPY_SDR_RX, chan, freq + low_if_shift_hz);
             dev->setSampleRate(SOAPY_SDR_RX, chan, rate);
             if (bw > 0.0) dev->setBandwidth(SOAPY_SDR_RX, chan, bw);
             if (gain >= 0.0) dev->setGain(SOAPY_SDR_RX, chan, gain);
@@ -2680,6 +2842,8 @@ int main(int argc, char** argv) {
             std::cerr << "SoapySDR RX started (CF32)\n";
         }
         std::cerr << "  rate(iq)  = " << rate << "\n";
+        LowIf low_if;
+        if (low_if_side != 0) low_if.setup(low_if_side, rate, low_if_pass_hz, low_if_stop_hz);
         std::cerr << "  rate(vid) = " << fs_vid << "\n";
         std::cerr << "  no_color  = " << (no_color ? "true" : "false") << "\n";
         std::cerr << "  dpll      = " << (!no_dpll ? "true" : "false") << " (Kp=" << dpll_kp << ", Ki=" << dpll_ki << ")\n";
@@ -2991,7 +3155,7 @@ int main(int argc, char** argv) {
                         }
 
                         dev->setFrequency(SOAPY_SDR_RX, chan,
-                                          (double)requested_mhz * 1.0e6);
+                                          (double)requested_mhz * 1.0e6 + low_if_shift_hz);
                         frequency_set = true;
                         rc = dev->activateStream(stream);
                         if (rc == 0) {
@@ -3104,6 +3268,25 @@ int main(int argc, char** argv) {
             if (n == 0) continue;
             diag.read_samps += (uint64_t)n;
 
+            // --auto_gain goes by what the receiver delivered, before any
+            // filtering here.
+            if (auto_gain) {
+                for (int i = 0; i < n; i += 8) {
+                    const float I = rxbuf[(size_t)i].real();
+                    const float Q = rxbuf[(size_t)i].imag();
+                    ag_power += I * I + Q * Q;
+                    ag_count++;
+                    if (std::fabs(I) > 0.98f || std::fabs(Q) > 0.98f) ag_clipped++;
+                }
+            }
+
+            if (low_if.side != 0) {
+                const auto t_lif = std::chrono::steady_clock::now();
+                low_if.run(rxbuf.data(), n);
+                diag.t_fm_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t_lif).count(), std::memory_order_relaxed);
+            }
+
             if (reset_fm_on_next_read) {
                 // Avoid a discriminator impulse between the last sample from
                 // the old RF channel and the first sample from the new one.
@@ -3146,9 +3329,6 @@ int main(int argc, char** argv) {
                 float I = rxbuf[(size_t)i].real();
                 float Q = rxbuf[(size_t)i].imag();
                 float mag_sq = I * I + Q * Q;
-                ag_power += mag_sq;
-                ag_count++;
-                if (std::fabs(I) > 0.98f || std::fabs(Q) > 0.98f) ag_clipped++;
                 if (mag_sq < DROP_THR_SQ) {
                     local_current_drop += 8;
                     if (local_current_drop > local_max_drop) local_max_drop = local_current_drop;
