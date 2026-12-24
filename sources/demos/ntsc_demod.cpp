@@ -107,6 +107,8 @@ static void usage() {
         << "  --freq <Hz>              Tune frequency (overrides --ch)\n"
         << "  --rate <sps>             IQ sample rate (default: 28.63636e6 = 8*fSC)\n"
         << "  --gain <dB>              RX gain\n"
+        << "  --auto_gain <dBFS>       Keep the signal near this level by setting the gain from here\n"
+        << "                           (the FPGA's own AGC lowers the gain and does not raise it again)\n"
         << "  --disc <ratio|atan2>     FM discriminator (default: atan2)\n"
         << "  --no_deemph              Disable CCIR-405 de-emphasis\n"
         << "  --no_dpll                Disable line DPLL (assume exact line timing)\n"
@@ -406,6 +408,8 @@ struct Diag {
     std::atomic<uint32_t> display_q_level{0}, display_q_high_water{0};
     std::atomic<uint64_t> retune_count{0}, retune_failures{0}, last_retune_ns{0};
     std::atomic<uint64_t> line_tx{0}, line_tx_fail{0};   // --line_udp datagrams sent / refused
+    std::atomic<int> rx_gain{-1};                        // --auto_gain: the gain in force, dB (-1: not ours)
+    std::atomic<int> rx_level_cdb{0};                    // ... and the level last measured, 0.01 dBFS
 
     // Signal Quality Metrics
     float subcarrier_err_hz = 0.0f, noise_floor = 0.0f;
@@ -493,6 +497,8 @@ struct Diag {
             << "  display_q=" << display_level << "/" << display_high << "  v_sync=" << vsync_like.load() << "\n"
             << "       age: first line " << age_first_ms << " ms (max " << age_first_max_ms
             << ")  last line " << age_last_ms << " ms (max " << age_last_max_ms << ")  pictures=" << age_n << "\n"
+            << "       gain=" << rx_gain.load(std::memory_order_relaxed) << " dB  level="
+            << (double)rx_level_cdb.load(std::memory_order_relaxed) * 0.01 << " dBFS (--auto_gain)\n"
             << "       line_udp: sent+=" << line_tx.exchange(0, std::memory_order_relaxed)
             << "  refused+=" << line_tx_fail.exchange(0, std::memory_order_relaxed) << "\n"
             << "       retune+=" << retunes << "  retune_err+=" << retune_errors
@@ -567,8 +573,12 @@ struct Diag {
                 "age_first_ms=%.2f\n"
                 "age_last_ms=%.2f\n"
                 "age_first_max_ms=%.2f\n"
-                "age_last_max_ms=%.2f\n",
-                age_first_ms, age_last_ms, age_first_max_ms, age_last_max_ms);
+                "age_last_max_ms=%.2f\n"
+                "rx_gain=%d\n"
+                "rx_level_dbfs=%.1f\n",
+                age_first_ms, age_last_ms, age_first_max_ms, age_last_max_ms,
+                rx_gain.load(std::memory_order_relaxed),
+                (double)rx_level_cdb.load(std::memory_order_relaxed) * 0.01);
             std::fclose(sf);
             if (std::strcmp(final_path, "/dev/shm/quadrf-ntsc-status") == 0) {
                 std::rename("/dev/shm/quadrf-ntsc-status.tmp", "/dev/shm/quadrf-ntsc-status");
@@ -2791,6 +2801,37 @@ int main(int argc, char** argv) {
         }
 
         bool use_deemph = !has_arg(argc, argv, "--no_deemph");
+
+        // --auto_gain: the gain is set from here, through FPGA register 0x6A
+        // (the gain in dB; writing it also switches the FPGA's own AGC off).
+        // That AGC lowers the gain when the signal grows and then leaves it
+        // there: after a strong moment the level stayed 8 to 10 dB under its
+        // target for as long as the stream ran, down where too few bits are
+        // left. Here the level of each tenth of a second is compared with the
+        // target, and the gain moved by what is missing (at most 12 dB down or
+        // 6 dB up at a time) once that has been more than 3 dB for half a
+        // second: a fade as an antenna or the camera moves is over sooner, and
+        // following one costs two changes of gain. Samples at full scale bring
+        // the gain 6 dB down at once.
+        const double auto_gain_dbfs = get_dbl(argc, argv, "--auto_gain", 1.0);
+        bool auto_gain = has_arg(argc, argv, "--auto_gain") && auto_gain_dbfs <= 0.0;
+        int rx_gain = (gain >= 0.0) ? (int)std::lround(gain) : 24;
+        double ag_power = 0.0;
+        uint64_t ag_count = 0, ag_clipped = 0;
+        int ag_out = 0;      // tenths of a second in a row outside the 3 dB: above 0 too weak, under 0 too strong
+        auto ag_since = std::chrono::steady_clock::now();
+#ifndef NTSC_NO_SOAPY
+        if (auto_gain && dev) {
+            rx_gain = std::clamp(rx_gain, 0, 60);
+            dev->writeRegister("FPGA", 0x6A, (unsigned)rx_gain);
+            diag.rx_gain.store(rx_gain, std::memory_order_relaxed);
+            std::cerr << "  auto_gain = " << auto_gain_dbfs << " dBFS, starting at " << rx_gain << " dB\n";
+        } else {
+            auto_gain = false;
+        }
+#else
+        auto_gain = false;
+#endif
         // ---------------------------------------------------------
         // THREAD 2: CONSUMER (de-emphasis, DPLL, and NTSC decoder)
         // ---------------------------------------------------------
@@ -3105,6 +3146,9 @@ int main(int argc, char** argv) {
                 float I = rxbuf[(size_t)i].real();
                 float Q = rxbuf[(size_t)i].imag();
                 float mag_sq = I * I + Q * Q;
+                ag_power += mag_sq;
+                ag_count++;
+                if (std::fabs(I) > 0.98f || std::fabs(Q) > 0.98f) ag_clipped++;
                 if (mag_sq < DROP_THR_SQ) {
                     local_current_drop += 8;
                     if (local_current_drop > local_max_drop) local_max_drop = local_current_drop;
@@ -3132,6 +3176,40 @@ int main(int argc, char** argv) {
                 diag.current_dropout_len = local_current_drop;
                 if (local_max_drop > diag.max_dropout_len) diag.max_dropout_len = local_max_drop;
             }
+
+#ifndef NTSC_NO_SOAPY
+            if (auto_gain && ag_count > 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ag_since).count() >= 0.1) {
+                const double level = 10.0 * std::log10(ag_power / (double)ag_count + 1e-12);
+                const double missing = auto_gain_dbfs - level;          // above 0: too weak
+                int step = 0;
+                if (ag_clipped * 200 > ag_count) {                      // over 0.5 % at full scale
+                    step = -6;
+                    ag_out = 0;
+                } else if (missing > 3.0 || missing < -3.0) {
+                    const int side = (missing > 0.0) ? 1 : -1;
+                    ag_out = (ag_out * side > 0) ? ag_out + side : side;
+                    if (ag_out >= 5 || ag_out <= -5) {
+                        step = (int)std::lround(std::clamp(missing, -12.0, 6.0));
+                        ag_out = 0;
+                    }
+                } else {
+                    ag_out = 0;
+                }
+                const int want = std::clamp(rx_gain + step, 0, 60);
+                if (want != rx_gain) {
+                    dev->writeRegister("FPGA", 0x6A, (unsigned)want);
+                    std::cerr << "[gain] " << rx_gain << " -> " << want << " dB (level " << level << " dBFS)\n";
+                    rx_gain = want;
+                    diag.rx_gain.store(rx_gain, std::memory_order_relaxed);
+                }
+                diag.rx_level_cdb.store((int)std::lround(level * 100.0), std::memory_order_relaxed);
+                ag_power = 0.0;
+                ag_count = 0;
+                ag_clipped = 0;
+                ag_since = std::chrono::steady_clock::now();
+            }
+#endif
 
             t_op_end = std::chrono::steady_clock::now();
             diag.t_fm_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(

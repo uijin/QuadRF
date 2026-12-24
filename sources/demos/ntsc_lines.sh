@@ -46,7 +46,8 @@ trap 'exit 143' TERM
 # Remove a stale request before the decoder starts. The decoder itself owns
 # initial and live frequency changes through its one SoapySDR device handle.
 rm -f /dev/shm/quadrf-ntsc-tune* /tmp/quadrf-ntsc-tune* 2>/dev/null || true
-# How hard the receiver is driven: the FPGA AGC's target level, dBFS.
+# How hard the receiver is driven: the level the decoder holds the signal at,
+# dBFS (--auto_gain).
 # The stock -14 is too much for FM video. The receiver's baseband then adds a
 # second harmonic of the carrier, 27 dB under it; an FM discriminator turns
 # that into a ripple whose pitch is the carrier's offset from the tuned
@@ -55,14 +56,20 @@ rm -f /dev/shm/quadrf-ntsc-tune* /tmp/quadrf-ntsc-tune* 2>/dev/null || true
 # sync's broad pulses (ntsc_tone_test.py), second harmonic against level:
 #   -8 dBFS -21 dBc    -14 dBFS -27 dBc    -20 dBFS -36..-38 dBc
 #   -27 dBFS -26 dBc (too few bits left)   -35 dBFS -16 dBc
+#
+# The decoder sets the gain itself, starting from the value given here. The
+# FPGA's own AGC (agc=) is left off: it lowers the gain when the signal grows
+# and does not raise it again, so one strong moment (an antenna turned, the
+# transmitter carried past) left the level 8 to 10 dB under its target for as
+# long as the stream ran.
 AGC_DBFS="${QUADRF_NTSC_AGC_DBFS:--20.0}"
-quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw=12.0,agc="$AGC_DBFS"
+quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw=12.0,gain=24
 
 # In the background, so that a signal to this script is acted on at once: the
 # decoder may be waiting in SoapySDR::readStream.
 "$DEMOD_BIN" --bypass_iir true --disc atan2 --no_deemph --read_samps 65536 \
   --args "numBuffers=2,bufferLength=65536" \
-  --diag_hz 2 --sat 1.0 --no_stdout --line_udp "$DEST" "$@" &
+  --diag_hz 2 --sat 1.0 --auto_gain "$AGC_DBFS" --no_stdout --line_udp "$DEST" "$@" &
 demod_pid=$!
 
 wait "$demod_pid"
