@@ -2973,10 +2973,14 @@ int main(int argc, char** argv) {
         // target for as long as the stream ran, down where too few bits are
         // left. Here the level of each tenth of a second is compared with the
         // target, and the gain moved by what is missing (at most 12 dB down or
-        // 6 dB up at a time) once that has been more than 3 dB for half a
-        // second: a fade as an antenna or the camera moves is over sooner, and
-        // following one costs two changes of gain. Samples at full scale bring
-        // the gain 6 dB down at once.
+        // 9 dB up at a time) once that has been more than 3 dB for half a
+        // second: a short fade as an antenna or the camera moves is over
+        // sooner, and following one costs two changes of gain. More than 8 dB
+        // off is acted on after two tenths: carried about, a transmitter's
+        // level moved 20 dB within a few seconds, and at half a second the
+        // gain ran behind it, down to -32 dBFS where the 8-bit samples leave
+        // about three steps. Samples at full scale bring the gain 6 dB down at
+        // once.
         const double auto_gain_dbfs = get_dbl(argc, argv, "--auto_gain", 1.0);
         bool auto_gain = has_arg(argc, argv, "--auto_gain") && auto_gain_dbfs <= 0.0;
         int rx_gain = (gain >= 0.0) ? (int)std::lround(gain) : 24;
@@ -3369,8 +3373,9 @@ int main(int argc, char** argv) {
                 } else if (missing > 3.0 || missing < -3.0) {
                     const int side = (missing > 0.0) ? 1 : -1;
                     ag_out = (ag_out * side > 0) ? ag_out + side : side;
-                    if (ag_out >= 5 || ag_out <= -5) {
-                        step = (int)std::lround(std::clamp(missing, -12.0, 6.0));
+                    const int wait = (missing > 8.0 || missing < -8.0) ? 2 : 5;
+                    if (ag_out >= wait || ag_out <= -wait) {
+                        step = (int)std::lround(std::clamp(missing, -12.0, 9.0));
                         ag_out = 0;
                     }
                 } else {
