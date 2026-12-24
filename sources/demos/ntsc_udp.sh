@@ -13,6 +13,7 @@
 #                          instead of line-doubled 640x480. About half the
 #                          encoder load; the viewer must honour the aspect.
 #   QUADRF_NTSC_UDP_GOP    frames between key frames      default 60 (1 s)
+#   QUADRF_NTSC_AGC_DBFS   receiver drive level, dBFS     default -20 (see below)
 #
 # The Raspberry Pi 5 has no hardware video encoder, so this is software
 # encoding, next to a decoder that itself takes about one core. Measured on a
@@ -126,7 +127,17 @@ mkfifo "$FIFO" || exit 1
 # Remove a stale request before the decoder starts. The decoder itself owns
 # initial and live frequency changes through its one SoapySDR device handle.
 rm -f /dev/shm/quadrf-ntsc-tune* /tmp/quadrf-ntsc-tune* 2>/dev/null || true
-quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw=12.0,agc=-14.0
+# How hard the receiver is driven: the FPGA AGC's target level, dBFS.
+# The stock -14 is too much for FM video. The receiver's baseband then adds a
+# second harmonic of the carrier, 27 dB under it; an FM discriminator turns
+# that into a ripple whose pitch is the carrier's offset from the tuned
+# frequency, that is, the picture's brightness: a herringbone over flat areas
+# that shifts as the camera or an antenna moves. Measured on the vertical
+# sync's broad pulses (ntsc_tone_test.py), second harmonic against level:
+#   -8 dBFS -21 dBc    -14 dBFS -27 dBc    -20 dBFS -36..-38 dBc
+#   -27 dBFS -26 dBc (too few bits left)   -35 dBFS -16 dBc
+AGC_DBFS="${QUADRF_NTSC_AGC_DBFS:--20.0}"
+quadrf-jtag --rx autosteer=1,antennas=15,interleave=0,tone_en=0,bw=12.0,agc="$AGC_DBFS"
 
 # The decoder and the encoder are both children of this script, joined by a
 # FIFO, so whichever ends first (or a signal to this script) stops the other:
